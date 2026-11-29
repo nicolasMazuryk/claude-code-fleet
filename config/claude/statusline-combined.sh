@@ -14,6 +14,10 @@ if ! command -v node >/dev/null 2>&1; then
   [ -n "$bin" ] && PATH="$bin:$PATH"
 fi
 printf '%s' "$input" | ccstatusline
-hud=$(printf '%s' "$input" | node "$HOME/.claude/plugins/claude-hud/statusline.mjs" 2>/dev/null | sed "s/Today //")
+# Session cost goes on the hud's daily-cost line, before the daily cost ("Today " label is replaced).
+cost=$(printf '%s' "$input" | jq -r '.cost.total_cost_usd // 0' 2>/dev/null)
+sess=""
+case "$cost" in ''|0|null) ;; *) sess=$(printf '\033[0;32m$%.2f\033[0m\033[2m | ' "$cost") ;; esac
+hud=$(printf '%s' "$input" | node "$HOME/.claude/plugins/claude-hud/statusline.mjs" 2>/dev/null | S="$sess" awk '{ if (!done && sub(/Today /, ENVIRON["S"])) done=1; print }')
 [ -n "$hud" ] && printf '%s' "$hud"
 exit 0
