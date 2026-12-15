@@ -80,11 +80,15 @@
       "Bash(fdesetup enable*)",
       "Bash(fdesetup disable*)",
       "Bash(fdesetup changerecovery*)",
-      "Bash(fdesetup removerecovery*)"
+      "Bash(fdesetup removerecovery*)",
+      "Bash(git push * *:main*)",
+      "Bash(git push * *:master*)",
+      "Bash(git push * *:refs/heads/main*)",
+      "Bash(git push * *:refs/heads/master*)"
     ],
     "defaultMode": "auto"
   },
-  "model": "sonnet",
+  "model": "opus",
   "hooks": {
     "PermissionDenied": [
       {

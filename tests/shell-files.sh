@@ -9,6 +9,6 @@ while IFS= read -r f; do
   case $f in
     *.sh|*.bash) echo "$f" ;;
     *.md|*.json|*.txt|*.hujson|*.plist|*.tmpl|*.service|*.conf|*.mp3|*.bats|Makefile|.gitignore) ;;
-    *) head -n1 "$f" | grep -qE '^#!.*\b(ba)?sh\b' && echo "$f" ;;
+    *) head -n1 "$f" | grep -E '^#!.*\b(ba)?sh\b' >/dev/null && echo "$f" ;;
   esac
 done

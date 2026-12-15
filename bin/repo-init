@@ -21,7 +21,7 @@ for a in "$@"; do
   esac
 done
 [ -n "$arg" ] || { echo "usage: repo-init [--rc] [--no-trust] <name|path|git-url>" >&2; exit 2; }
-in_list() { grep -vE '^[[:space:]]*(#|$)' "$REPOS_FILE" | sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//; s/^[[:space:]]*//' | grep -qxF "$1"; }
+in_list() { grep -vE '^[[:space:]]*(#|$)' "$REPOS_FILE" | sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//; s/^[[:space:]]*//' | grep -xF "$1" >/dev/null; }
 
 case $arg in
   *://*|git@*) dir="$AGENTS_ROOT/$(basename "$arg" .git)"; [ -d "$dir" ] || git clone "$arg" "$dir" ;;
