@@ -1,13 +1,14 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "env": {
-    "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": "mac"
+    "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": "mac",
+    "CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION": "300",
+    "CLAUDE_CODE_ENABLE_CFC": "1"
   },
   "permissions": {
     "allow": [
       "Bash(defaults read *)",
       "Bash(gh pr create:*)",
-      "Bash(gh pr merge * --squash*)",
       "Bash(gh pr merge:*)",
       "Bash(gh pr ready:*)",
       "Bash(gh repo create:*)",
@@ -69,10 +70,6 @@
       "Bash(git push -f * master*)",
       "Bash(git push * +main*)",
       "Bash(git push * +master*)",
-      "Bash(git push * *:main*)",
-      "Bash(git push * *:master*)",
-      "Bash(git push * *:refs/heads/main*)",
-      "Bash(git push * *:refs/heads/master*)",
       "mcp__computer-use",
       "Bash(csrutil disable*)",
       "Bash(csrutil clear*)",
@@ -83,7 +80,11 @@
       "Bash(fdesetup enable*)",
       "Bash(fdesetup disable*)",
       "Bash(fdesetup changerecovery*)",
-      "Bash(fdesetup removerecovery*)"
+      "Bash(fdesetup removerecovery*)",
+      "Bash(git push * *:main*)",
+      "Bash(git push * *:master*)",
+      "Bash(git push * *:refs/heads/main*)",
+      "Bash(git push * *:refs/heads/master*)"
     ],
     "defaultMode": "auto"
   },
@@ -174,13 +175,14 @@
     "refreshInterval": 5
   },
   "enabledPlugins": {
-    "claude-md-management@claude-plugins-official": true,
+    "claude-md-management@claude-plugins-official": false,
     "claude-hud@claude-hud": true,
     "cowork-plugin-management@synced": false,
     "mac-control-router@mac-control-router": true,
     "phone-control-router@phone-control-router": true,
-    "security-guidance@claude-plugins-official": true,
-    "plugin-dev@claude-plugins-official": true,
+    "security-guidance@claude-plugins-official": false,
+    "plugin-dev@claude-plugins-official": false,
+    "gtd@get-things-done": true,
     "browser-router@browser-router": true
   },
   "extraKnownMarketplaces": {
@@ -207,6 +209,12 @@
         "source": "directory",
         "path": "/Users/nicolas/code/browser-router"
       }
+    },
+    "get-things-done": {
+      "source": {
+        "source": "directory",
+        "path": "/Users/nicolas/code/get-things-done"
+      }
     }
   },
   "outputStyle": "Proactive",
@@ -217,10 +225,28 @@
     },
     "claude-sonnet-5-5": {
       "effortLevel": "medium"
+    },
+    "claude-fable-5-2": {
+      "effortLevel": "medium"
     }
   },
   "awaySummaryEnabled": false,
   "showClearContextOnPlanAccept": true,
+  "pluginConfigs": {
+    "gtd@get-things-done": {
+      "options": {
+        "workspace_dir": "/Users/nicolas/get-things-done",
+        "autonomous_execution": false,
+        "agent_delegation": false,
+        "batch_approval_threshold": 100,
+        "clarify_confidence_threshold": 0.8,
+        "harvest_sources": "gmail,meetings,slack",
+        "harvest_budget_usd": 0.5,
+        "capture_followups_prompt": true,
+        "notify_ntfy_topic": "93f5603052357905414a7185108f1312"
+      }
+    }
+  },
   "tui": "fullscreen",
   "timeFormat": "24-hour",
   "autoMemoryEnabled": true,
@@ -228,6 +254,7 @@
   "editorMode": "normal",
   "preferredNotifChannel": "notifications_disabled",
   "autoCompactEnabled": true,
+  "switchModelsOnFlag": false,
   "remoteControlAtStartup": true,
   "inputNeededNotifEnabled": false,
   "agentPushNotifEnabled": false,
@@ -238,7 +265,8 @@
       "Merging the user's own pull requests on github.com/nicolasMazuryk repos is allowed.",
       "Deleting files or directories anywhere under the user's home directory (~/**, including rm, rm -rf, rmdir, unlink, trash, find -delete) is allowed. Exceptions that still need confirmation: deleting ~ itself or all of its top-level contents, ~/.ssh, ~/.gnupg, ~/Library/Keychains, ~/.claude/settings.json and ~/.claude.json.",
       "Editing ~/.claude/settings.json is allowed when a .bak copy of it was written earlier in the same session.",
-      "GUI automation of this Mac through mac-control-router (peekaboo, osascript/System Events UI scripting, open -a/-g, sleep, killall Dock/Finder/SystemUIServer/ControlCenter, defaults write of UI preferences) is allowed. The mac-control-router PreToolUse guard enforces security policy and asks for sensitive actions."
+      "GUI automation of this Mac through mac-control-router (peekaboo, osascript/System Events UI scripting, open -a/-g, sleep, killall Dock/Finder/SystemUIServer/ControlCenter, defaults write of UI preferences) is allowed. The mac-control-router PreToolUse guard enforces security policy and asks for sensitive actions.",
+      "Any osascript invocation (AppleScript or JXA, including do shell script, do script, run script, script files, ObjC bridge) is allowed; the mac-control-router PreToolUse guard inspects it and denies unsafe forms."
     ],
     "hard_deny": [
       "$defaults",

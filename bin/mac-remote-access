@@ -37,7 +37,7 @@ ac_value() { $PMSET -g custom 2>/dev/null | awk -v k="$1" '/^AC Power:/{ac=1;nex
 phone_keys() { local n=0; [ -f "$AK" ] && n=$(grep -vE '^[[:space:]]*(#|$)' "$AK" | grep -vc "$SELFTEST_TAG"); echo "${n:-0}"; }
 mosh_rule_ok() {
   local p; p=$(realpath "$MOSH_SERVER" 2>/dev/null) || return 1
-  $FW --listapps 2>/dev/null | grep -A1 -F "$p" | grep -q 'Allow incoming'
+  $FW --listapps 2>/dev/null | grep -A1 -F "$p" | grep 'Allow incoming' >/dev/null
 }
 
 status() {
@@ -61,7 +61,7 @@ add_key() {
   [ -n "$in" ] || { echo "usage: mac-remote-access add-key <file.pub|->" >&2; return 2; }
   if [ "$in" = - ]; then key=$(cat); else key=$(cat "$in") || return 1; fi
   key=$(printf '%s\n' "$key" | grep -vE '^[[:space:]]*(#|$)' | tr -d '\r')
-  if printf '%s' "$key" | grep -q 'PRIVATE KEY'; then
+  if printf '%s' "$key" | grep 'PRIVATE KEY' >/dev/null; then
     echo "add-key: that is a PRIVATE key; send only the public key (Moshi → Keys → share public key)" >&2; return 1; fi
   [ "$(printf '%s\n' "$key" | wc -l | tr -d ' ')" = 1 ] || { echo "add-key: expected exactly one public key line" >&2; return 1; }
   tmp=$(mktemp); printf '%s\n' "$key" > "$tmp"
