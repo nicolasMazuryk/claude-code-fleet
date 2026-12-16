@@ -3,7 +3,7 @@
 `S=~/.claude/skills/orchestrate/scripts`, `R=<run-dir>`.
 
 1. **Observe.** `$S/orchestrator-status $R --json`. Row `orchestrator` is this session; every other row is a job with
-   `role`, `live` (busy/idle/waiting/absent), `waiting_for`, `ctx_tokens`, `state`, `step`, `age_min`, `needs_input`,
+   `role`, `live` (busy/idle/waiting/absent), `waiting_for`, `ctx_tokens`, `ctx_peak`, `compactions`, `relaunches`, `state`, `step`, `age_min`, `needs_input`,
    and for live planners `plan` (ready/asking/none). Also check `jobs/*/answer.md` newer than the job's last resume.
 
 2. **Human input needed.** Triggers: `state == blocked` (except a merge request, below); `waiting_for` mentions a permission prompt (except a planner
@@ -20,7 +20,7 @@
      (stop + resume when blocked/idle; exit 10 = still working → SendMessage the printed text; never `--resume` a
      running session). When the user wrote `answer.md` directly, resume with `cd <job cwd> && claude --resume
      <session_id> --bg "Read <R>/jobs/<job>/answer.md and continue from handoff.md."` (same never-resume-running rule).
-     If resume fails or exit 3, relaunch fresh with `orchestrator-launch` using the Resume prompt. Re-arm the loop if
+     If resume fails or exit 3, relaunch fresh with `orchestrator-launch --reason answer` using the Resume prompt. Re-arm the loop if
      it was paused for this answer.
    - **Merge requests** (`state == blocked`, step `merge <job> <sha>`) are not a human decision. Check that `<sha>` is
      the tip of `orchestrator/<slug>/<job>`, that the job's verifier PASSed on it (when the card has Verify = V), and
@@ -31,7 +31,7 @@
 
 3. **Context: planned handoff and compaction.** Workers (planner/implementer/verifier) launch with
    `--autocompact <compact_at>` (workers' value in PLAN.md `## Settings`, default 300k), which is only a safety net. The
-   orchestrator launches with 200k. `handoff_at` (180k) comes from `## Settings`. Every session has the SessionStart
+   orchestrator launches with 200k. `handoff_at` (240k) comes from `## Settings`. Every session has the SessionStart
    `compact` hook (`orchestrator-recontext`), which re-injects the run context after a compaction. Slash commands sent
    by SendMessage arrive as plain text and never run, so the orchestrator never sends `/compact`.
    - **Planned handoff.** Trigger: a worker's `ctx_tokens > handoff_at` and no `handoff_sent` Logged for this session
@@ -44,15 +44,19 @@
      - Log `handoff_sent <job>` (with the session name).
    - **After the handoff is sent:** wait until the session is idle (a planner: `plan: ready`), at most 2 ticks; past
      that, stop it anyway and Log `handoff_timeout <job>`. Then:
-     - implementer/verifier: `claude stop <id>`, then relaunch with `orchestrator-launch` for the same status id
-       (`<job>`, `V-<job>`, `PV-<job>`; `-r<n>` naming is automatic) and the role's continue prompt: Resume (fresh
-       session), Continue (verifier).
+     - implementer/verifier: `claude stop <id>`, then relaunch with `orchestrator-launch --reason handoff` for the
+       same status id (`<job>`, `V-<job>`, `PV-<job>`; `-r<n>` naming is automatic) and the role's continue prompt:
+       Resume (fresh session), Continue (verifier).
      - planner: `$S/orchestrator-plan $R <job>`, then `mv $R/jobs/<job>/plan.md $R/jobs/<job>/plan-draft.md` (a draft
-       is never plan.md and never sets `plan_ready`), `claude stop <id>`, and relaunch `P-<job>` with `--plan` and
-       Continue (planner). If it never reached `ready` (timeout), relaunch with Continue (planner) when an
-       earlier `plan-draft.md` exists, otherwise with Launch (planner).
+       is never plan.md and never sets `plan_ready`), `claude stop <id>`, and relaunch `P-<job>` with `--plan --reason
+       handoff` and Continue (planner). If it never reached `ready` (timeout), relaunch with Continue (planner) when
+       an earlier `plan-draft.md` exists, otherwise with Launch (planner).
      - The slot carries over: a handoff relaunch does not count as a new launch against the cap. Log `handoff_relaunch
        <job> <new name>`.
+     - **Oversized card.** On a status id's **2nd** handoff relaunch (two `reason: handoff` entries in its
+       `sessions[]`), Log `oversized <job>` and add it to Open items in `ORCHESTRATOR.md` (REPORT.md lists it for the
+       next planning round). The card was sized past the ~180k new-context budget (SKILL.md Right-size); the run does
+       not re-split it and the job continues.
      - Once the new session is live in `orchestrator-status`, `claude rm <old id>` the stopped predecessor (its state
        is in handoff.md / verify-report.md / plan-review.md / plan-draft.md). Never pass `--discard-unpushed` or
        `--force-remove-worktree`; if `rm` refuses, leave it stopped (the cleanup sweep, step 6, retries it). Log
@@ -60,7 +64,7 @@
    - **Fallback, unplanned.** Any of: `ctx_tokens > compact_at` and still growing over two ticks (compaction is not
      firing); after a compaction the session redoes steps listed as Done, contradicts a recorded decision, or works
      outside its card; compaction errors in the logs; a planned handoff that hasn't reached idle after 2 ticks. Then
-     `claude stop <id>` and relaunch through the planned-handoff path above (Log the reason).
+     `claude stop <id>` and relaunch through the planned-handoff path above (`--reason handoff`; Log the reason).
    - **Compaction happened** (`ctx_tokens` dropped well below the previous tick's value without a handoff relaunch;
      the 300k safety net fired): next tick, read `claude logs <name>` tail. It should show the session re-reading its
      protocol, card and handoff.md before acting; otherwise take the fallback.
@@ -71,13 +75,15 @@
      re-arm it if it's missing (unless the run is finished or paused for the user).
 
 4. **Stalls.** `state == running` and `age_min > 10`: SendMessage asking for a status update. `> 25`: read
-   `claude logs <name>`; nudge, restart from handoff (planned handoff path, step 3), or block and ask the user. Same failure
-   twice → block. Session `absent` but state is `running`: it died (`absent` with state `done` was removed by the
-   cleanup sweep and is normal). Relaunch from handoff once; second death → block.
+   `claude logs <name>`; nudge, restart from handoff (planned handoff path, step 3, `--reason handoff`), or block and
+   ask the user. Same failure twice → block. Session `absent` but state is `running`: it died (`absent` with state
+   `done` was removed by the cleanup sweep and is normal). Relaunch from handoff once (`orchestrator-launch --reason
+   death`); second death → block.
 
 5. **Gates and dispatch.** Every launch takes its role's model/effort from PLAN.md `## Settings` (orchestrator,
    planner, implementer, verifier), never a hard-coded value.
-   - `ready_for_verify` → enqueue verifier `V-<job>` (verifiers jump the queue).
+   - `ready_for_verify` → enqueue verifier `V-<job>` (verifiers jump the queue). A launch after an earlier FAIL is a
+     re-verify: `orchestrator-launch --reason reverify`.
    - Verifier finished: read `jobs/<job>/verify-report.md`. PASS → set job `verify_pass` and resume the implementer
      with "Verify passed; continue with the gated step." FAIL → resume the implementer with "Verify failed; read
      verify-report.md, fix, then set ready_for_verify again." Third FAIL → block and ask the user.
@@ -102,10 +108,10 @@
         is present; the plan's write set is a subset of the card's owned writes; no step takes a gated action the card
         does not authorize; every acceptance check is covered. Write `jobs/<job>/plan-check.md` (`PASS`/`FAIL` on the
         first line, one line per check). FAIL → relaunch the planner once (`P-<job>` gets `-r<n>`) with the
-        Revise prompt; a second FAIL blocks the job and asks the user.
+        Revise prompt and `--plan --reason revise`; a second FAIL blocks the job and asks the user.
      4. **Plan review.** `yes+review`: after the check passes, enqueue verifier `PV-<job>` (jumps the queue, verifier
         model/effort, Launch (plan review) prompt). Read `jobs/<job>/plan-review.md`: PASS → job `plan_approved`;
-        FAIL → relaunch the planner with the Revise prompt, then check and review again; a second FAIL blocks the job.
+        FAIL → relaunch the planner with the Revise prompt (`--plan --reason revise`), then check and review again; a second FAIL blocks the job.
         `yes`: a passed check sets `plan_approved` directly.
    - **Launchable job** = all of:
      1. Every dependency is `done`, and `verify_pass` where its card requires verification.
@@ -163,6 +169,12 @@
 
 ## Notes
 - Context tokens = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of the session's last
-  assistant message (orchestrator-status computes it from the transcript).
+  assistant message (`ctx_tokens`; orchestrator-status computes it from the transcript with `orchestrator-ctx`).
+  `ctx_peak` is the session's maximum, compactions included (a compaction's `preTokens`); `compactions` counts them;
+  `relaunches` = launches − 1 of the status id.
+- Every tick's orchestrator-status records each live session's numbers in `jobs/<id>/context.json` (one entry per
+  session name, with its launch `reason`); orchestrator-cleanup records the final numbers right before `claude rm`.
+  The file outlives the sessions and feeds `orchestrator-status <run-dir> --context` (REPORT.md "Context usage"), the
+  data for tuning `handoff_at` and card sizing.
 - Sessions launched outside `orchestrator-launch` lack the 300k safety net and the hook; relaunch them through it.
 - Keep your own output terse; anything worth keeping goes into `ORCHESTRATOR.md`, not the conversation.

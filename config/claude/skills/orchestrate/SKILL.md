@@ -1,6 +1,7 @@
 ---
 name: orchestrate
-description: Run a big task or an existing Claude Code plan end-to-end with the orchestrator → (planner →) implementers pattern, the way a principal engineer would. One orchestrator Claude Code session (opus, effort medium by default) builds a dependency graph, executes the work in correct dependency order, and runs in parallel only the jobs that pass a strict parallel-safety test (up to 8 background sessions; each may use its own sub-agents), sequential wherever that yields a better result. Non-trivial jobs are first planned by a plan-mode planner session (sonnet, effort high), checked (and optionally reviewed) against their exact write set, then implemented by a fresh implementer session (sonnet, effort medium) from the approved plan. Model and effort are configurable per role (orchestrator, planner, implementer, verifier). Quality over speed. It monitors sessions every 3 minutes, relaunches planner/implementer/verifier sessions fresh from handoff notes at 180k context tokens (auto-compaction at 300k is only a safety net), auto-compacts the orchestrator itself at 200k with run context re-injected, pauses the session that needs human input and holds everything that depends on it, runs independent verifier sessions, integrates incrementally, and drives the task to verified completion. Use when the user says "orchestrate", "/orchestrate <task|plan.md>", "run this plan with parallel agents/sessions", "orchestrator-implementer", or hands over a large multi-part task to execute autonomously. Not for small single-session tasks.
+disable-model-invocation: true
+description: Run a big task or an existing Claude Code plan end-to-end with the orchestrator → (planner →) implementers pattern, the way a principal engineer would. One orchestrator Claude Code session (opus, effort medium by default) builds a dependency graph, executes the work in correct dependency order, and runs in parallel only the jobs that pass a strict parallel-safety test (up to 8 background sessions; each may use its own sub-agents), sequential wherever that yields a better result. Non-trivial jobs are first planned by a plan-mode planner session (sonnet, effort high), checked (and optionally reviewed) against their exact write set, then implemented by a fresh implementer session (sonnet, effort medium) from the approved plan. Model and effort are configurable per role (orchestrator, planner, implementer, verifier). Quality over speed. It monitors sessions every 3 minutes, relaunches planner/implementer/verifier sessions fresh from handoff notes at 240k context tokens (auto-compaction at 300k is only a safety net), auto-compacts the orchestrator itself at 200k with run context re-injected, pauses the session that needs human input and holds everything that depends on it, runs independent verifier sessions, integrates incrementally, and drives the task to verified completion. Use when the user says "orchestrate", "/orchestrate <task|plan.md>", "run this plan with parallel agents/sessions", "orchestrator-implementer", or hands over a large multi-part task to execute autonomously. Not for small single-session tasks.
 argument-hint: "<task text | path/to/plan.md> [--go] [--max N] [--run-dir DIR] [--orchestrator M/E] [--planner M/E] [--implementer M/E] [--verifier M/E]   |   run <run-dir>"
 ---
 
@@ -31,7 +32,7 @@ Defaults (the user may override any in the request):
 | Verifier model/effort (code verify + plan review) | sonnet / medium | `--verifier sonnet/medium` |
 | Max live planner+implementer+verifier sessions | 8 (a ceiling, not a target) | `--max N` |
 | Monitor tick | every 3 min | |
-| Worker planned handoff (planner/implementer/verifier) | 180k context tokens → fresh relaunch | |
+| Worker planned handoff (planner/implementer/verifier) | 240k context tokens → fresh relaunch | |
 | Worker auto-compact (safety net) | 300k (`--autocompact 300k`) | |
 | Orchestrator auto-compact | 200k (`--autocompact 200k`); all state is in files | |
 | Permission mode | `auto`; planners `plan` | |
@@ -42,9 +43,10 @@ Plain-language overrides ("orchestrator opus high", "planners on opus") work too
 xhigh, max. The resolved values go into PLAN.md `## Settings`; every launch reads its role's model/effort from there.
 
 Scripts (in this skill's `scripts/`, call by absolute path `~/.claude/skills/orchestrate/scripts/...`):
-- `orchestrator-launch [--plan] <run-dir> <job> <cwd> <model> <effort> <prompt> [compact_at]`: start a bg session with
-  `--autocompact <compact_at>` (default 300k) and the post-compaction hook, and record it in the job's status.
-  `--plan` starts it in plan mode (planners `P-<job>`); otherwise `auto`.
+- `orchestrator-launch [--plan] [--reason R] <run-dir> <job> <cwd> <model> <effort> <prompt> [compact_at]`: start a bg
+  session with `--autocompact <compact_at>` (default 300k) and the post-compaction hook, and record it in the job's
+  status. `--plan` starts it in plan mode (planners `P-<job>`); otherwise `auto`. `--reason
+  initial|handoff|revise|reverify|death|answer` (default `initial`) is stored on its `sessions[]` entry.
 - `orchestrator-plan <run-dir> <job>`: read planner `P-<job>`'s transcript. `ready <path>` (ExitPlanMode pending; the
   plan is written to `jobs/<job>/plan.md`), `asking` + the question (AskUserQuestion pending), or `none`.
 - `orchestrator-set-status <run-dir> <job> <state> "<step>" ["<needs_input>"] [--field key=value]...`:
@@ -57,8 +59,12 @@ Scripts (in this skill's `scripts/`, call by absolute path `~/.claude/skills/orc
   Prints `removed|kept|absent <name> <id>`; idempotent. `--all` is the per-tick sweep: every `done` id, refusals
   retried next tick (exit 0 unless something was kept); never the orchestrator session.
 - `orchestrator-status <run-dir> [--json]`: one row for the orchestrator session itself, then one per job: role
-  (planner/implementer/verifier), live state, waiting-for, context tokens, job state, minutes since update, and
-  `plan: ready|asking|none` for live planners.
+  (planner/implementer/verifier), live state, waiting-for, context tokens (`ctx_tokens` current, `ctx_peak`),
+  `compactions`, `relaunches`, job state, minutes since update, and `plan: ready|asking|none` for live planners. It
+  records each live session's context numbers in `jobs/<id>/context.json`. `--context [--json]`: per-job context
+  summary of the run (sessions, relaunches by reason, max peak, compactions), removed sessions included.
+- `orchestrator-ctx <session_id>`: `{last, peak, compactions, pre_compact_max}` from the session's transcript.
+  `--record <run-dir> <id> <name> <session_id>` also merges them into `jobs/<id>/context.json`.
 - `orchestrator-recontext <run-dir> <job|P-job|V-job|PV-job|orchestrator>`: the run context re-injected after compaction (it runs as
   a SessionStart `compact` hook). `--settings <run-dir> <job>` prints the `--settings` JSON that installs that hook.
 - `orchestrator-answer <run-dir> <job> "<text>"|-`: append the user's answer verbatim (UTC header) to
@@ -74,7 +80,7 @@ else → **Plan mode**.
 Run dir: `--run-dir`, else the current directory if it holds `PLAN.md` and `jobs/`, else ask. Then:
 1. `~/.claude/skills/orchestrate/scripts/orchestrator-answer <run-dir> <job> "<text>"` with the user's words exactly
    (pass them via `-` and stdin when they contain quotes or newlines). Exit 10 → SendMessage the printed text to the
-   printed session name (exact ListAgents name). Exit 3 → relaunch per `references/tick.md` step 3 (Resume prompt).
+   printed session name (exact ListAgents name). Exit 3 → relaunch per `references/tick.md` step 3 (Resume prompt, `--reason answer`).
 2. Remove the job from "Pending decisions" in `ORCHESTRATOR.md`, release its held dependents, Log the answer.
 3. Re-arm the loop if CronList shows no tick task for this run: CronCreate `*/3 * * * *`, recurring, prompt
    `Run one orchestrator tick for <run-dir> per the orchestrate skill references/tick.md`. Then run one tick now.
@@ -111,8 +117,11 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
    - **Integrate incrementally.** After each parallel stage that touches the same repo, an integration job merges the
      stage's branches in dependency order and runs the full suite before any dependent job starts. A final integration
      job and the e2e verify job close the plan.
-   - **Right-size:** a job is ~30–60 min of agent work, comfortably inside one 180k handoff window. Merge tiny jobs; split huge
-     ones or mark them "fan out sub-agents" in the card. Critical-path jobs go first in the queue.
+   - **Right-size:** a job is ~30–60 min of agent work and **under ~180k tokens of new context** (files read, tool
+     output, edits, test logs). That leaves ~60k of headroom (protocol, card, plan, handoff writes) below the 240k
+     handoff, so the job finishes in one session. A card expected to need more is split into a dependency chain at a
+     natural boundary, or marked "fan out sub-agents" when the bulk is parallel reading. A card that hands off
+     repeatedly is a sizing defect, not a limit problem. Merge tiny jobs. Critical-path jobs go first in the queue.
    - **Stages:** group jobs into stages in dependency order; a stage contains only jobs that pass the parallel-safety
      test pairwise. A stage of one job is normal.
    - **Human gates** for anything irreversible or outward-facing the task doesn't explicitly authorize (push, publish,
@@ -165,7 +174,8 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
 4. **Finish:** when the e2e verify job PASSes and no gate is open: run a last sweep
    `~/.claude/skills/orchestrate/scripts/orchestrator-cleanup <run-dir> --all` and Log its output; write
    `<run-dir>/REPORT.md` (what was done, where it lives, verification evidence, open items, including every `kept`
-   session and skipped job from the cleanup); schedule any delayed checks the plan asks for, stop the loop, and end with a
+   session, skipped job and `oversized` job, and a "Context usage" section with the
+   `~/.claude/skills/orchestrate/scripts/orchestrator-status <run-dir> --context` table); schedule any delayed checks the plan asks for, stop the loop, and end with a
    `result:` line. If the task proves impossible, write `failed:` with the reason. The orchestrator's own session is
    never cleaned up: it stays as the run's handle.
 

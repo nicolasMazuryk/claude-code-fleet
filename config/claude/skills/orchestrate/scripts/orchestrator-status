@@ -1,43 +1,80 @@
 #!/usr/bin/env bash
-# orchestrator-status <run-dir> [--json] — per job: live session state, waiting-for, context tokens, job state, step,
-# age. The first row (job "orchestrator", role "orchestrator") is the orchestrator session itself (<slug>-orchestrator).
-# Roles: P-* planner, V-*/PV-* verifier, else implementer. Live planners also get plan: ready|asking|none (orchestrator-plan).
+# orchestrator-status <run-dir> [--json] — per job: live session state, waiting-for, context tokens (current and peak),
+# compactions, relaunches, job state, step, age. The first row (job "orchestrator", role "orchestrator") is the
+# orchestrator session itself (<slug>-orchestrator). Roles: P-* planner, V-*/PV-* verifier, else implementer. Live
+# planners also get plan: ready|asking|none (orchestrator-plan). For every job whose current session is live it records
+# that session's context numbers in jobs/<id>/context.json (orchestrator-ctx --record), so they survive its removal.
+# orchestrator-status <run-dir> --context [--json] — per-job context summary of the run from context.json and the
+# status.json sessions[] history (removed sessions included): sessions, relaunches by reason, max peak, compactions.
+# Read-only; does not call claude.
 set -euo pipefail
-run=$(cd "${1:?usage: orchestrator-status <run-dir> [--json]}" && pwd); mode=${2:-table}
+run=$(cd "${1:?usage: orchestrator-status <run-dir> [--json] | <run-dir> --context [--json]}" && pwd); mode=${2:-table}
 slug=$(basename "$run"); S=$(cd "$(dirname "$0")" && pwd)
+
+if [ "$mode" = --context ]; then
+  rows='[]'
+  for d in "$run"/jobs/*/; do
+    [ -d "$d" ] || continue
+    s="$d/status.json" c="$d/context.json" st='{}' cx='{}'
+    [ -s "$s" ] && st=$(cat "$s"); [ -s "$c" ] && cx=$(cat "$c")
+    [ "$st$cx" != '{}{}' ] || continue
+    rows=$(jq -c --arg j "$(basename "$d")" --argjson st "$st" --argjson cx "$cx" '. + [
+      ($st.sessions // []) as $h | ($cx.sessions // {} | to_entries | map(.value + {name: .key})) as $c
+      # one entry per launch in sessions[] (names can repeat), its numbers matched by session_id (by name only when
+      # the launch recorded none); then context.json entries that sessions[] does not know
+      | [ $h | to_entries[] | .key as $i | .value as $s
+          | (if ($s.session_id // "") != "" then [$c[] | select(.session_id == $s.session_id)]
+             else [$c[] | select(.name == $s.name)] end | first) as $m
+          | { reason: ($s.reason // (if $i == 0 then "initial" else "relaunch" end)), peak: $m.peak, compactions: $m.compactions } ]
+        as $hv
+      | ($hv + [$c[] | select(. as $e | $h | any((.session_id // "") == ($e.session_id // "-") or .name == $e.name) | not)]) as $v
+      | { job: $j, sessions: ($v | length), relaunches: ([($v | length) - 1, 0] | max),
+          by_reason: ([$v[] | .reason | select(. != "initial")] | group_by(.) | map("\(.[0]):\(length)") | join(" ")),
+          peak: ([$v[] | .peak | numbers] | max), compactions: ([$v[] | .compactions | numbers] | add // 0) } ]' <<<"$rows")
+  done
+  if [ "${3:-}" = --json ]; then jq . <<<"$rows"; exit 0; fi
+  { printf 'JOB\tSESSIONS\tRELAUNCHES\tBY_REASON\tPEAK\tCOMPACTIONS\n'
+    jq -r '.[] | [.job, .sessions, .relaunches, (if .by_reason == "" then "-" else .by_reason end),
+       (.peak // "-"), .compactions] | map(tostring) | @tsv' <<<"$rows"; } | column -t -s$'\t'
+  exit 0
+fi
+
 agents=$(claude agents --json 2>/dev/null || echo '[]')
-ctx() { # context tokens of the session's last assistant message
-  local f; f=$(find "$HOME/.claude/projects" -name "$1.jsonl" -print -quit 2>/dev/null)
-  [ -n "$f" ] || { echo null; return; }
-  tail -n 400 "$f" | jq -R -s -c '[split("\n")[] | fromjson? | select(.type == "assistant" and .message.usage)]
-    | last | if . == null then null else .message.usage
-    | ((.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)) end'
-}
+nul='{"last":null,"peak":null,"compactions":null}'
 olive=$(jq -c --arg n "$slug-orchestrator" '[.[] | select(.name == $n)] | last // {}' <<<"$agents")
-osid=$(jq -r '.sessionId // empty' <<<"$olive"); otok=null; [ -n "$osid" ] && otok=$(ctx "$osid")
-rows=$(jq -c --argjson live "$olive" --argjson tok "$otok" --arg n "$slug-orchestrator" -n '[{
+osid=$(jq -r '.sessionId // empty' <<<"$olive"); oc=$nul; [ -n "$osid" ] && oc=$("$S/orchestrator-ctx" "$osid")
+rows=$(jq -c --argjson live "$olive" --argjson c "$oc" --arg n "$slug-orchestrator" -n '[{
     job: "orchestrator", role: "orchestrator", session_name: $n, session_id: ($live.sessionId // null),
     state: "-", step: "-", live: ($live.state // "absent"), status: ($live.status // null),
-    waiting_for: ($live.waitingFor // null), pid: ($live.pid // null), ctx_tokens: $tok, age_min: null }]')
+    waiting_for: ($live.waitingFor // null), pid: ($live.pid // null), ctx_tokens: $c.last, ctx_peak: $c.peak,
+    compactions: $c.compactions, relaunches: null, age_min: null }]')
 for s in "$run"/jobs/*/status.json; do
   [ -e "$s" ] || continue
-  sid=$(jq -r '.session_id // empty' "$s")
+  sid=$(jq -r '.session_id // empty' "$s"); sname=$(jq -r '.session_name // empty' "$s")
   live=$(jq -c --arg sid "$sid" '[.[] | select($sid != "" and .sessionId == $sid)] | last // {}' <<<"$agents")
-  tok=null; [ -n "$sid" ] && tok=$(ctx "$sid")
-  j=$(jq -r '.job // empty' "$s"); plan=null
+  j=$(basename "$(dirname "$s")"); c=$nul
+  if [ -n "$sid" ] && [ "$live" != '{}' ] && [ -n "$sname" ]; then
+    c=$("$S/orchestrator-ctx" --record "$run" "$j" "$sname" "$sid")
+  elif [ -n "$sid" ]; then
+    c=$("$S/orchestrator-ctx" "$sid")
+  fi
+  plan=null
   if [[ $j == P-* ]] && [ "$live" != '{}' ]; then
     plan=$("$S/orchestrator-plan" "$run" "$j" 2>/dev/null | head -1 | cut -d' ' -f1 | jq -R .) || plan=null
     [ -n "$plan" ] || plan=null
   fi
-  rows=$(jq -c --slurpfile st "$s" --argjson live "$live" --argjson tok "$tok" --argjson plan "$plan" '. + [ $st[0] + {
+  rows=$(jq -c --slurpfile st "$s" --argjson live "$live" --argjson c "$c" --argjson plan "$plan" '. + [ $st[0] + {
       role: (($st[0].job // "") as $j | if $j | startswith("P-") then "planner"
              elif ($j | startswith("V-")) or ($j | startswith("PV-")) then "verifier" else "implementer" end),
       live: ($live.state // (if $live == {} then "absent" else "?" end)),
       status: ($live.status // null), waiting_for: ($live.waitingFor // null), pid: ($live.pid // null),
-      ctx_tokens: $tok, plan: $plan,
+      ctx_tokens: $c.last, ctx_peak: $c.peak, compactions: $c.compactions,
+      relaunches: (if $st[0].launches then $st[0].launches - 1 else null end), plan: $plan,
       age_min: (if $st[0].updated_at then ((now - ($st[0].updated_at | fromdateiso8601)) / 60 | floor) else null end) } ]' <<<"$rows")
 done
 if [ "$mode" = --json ]; then jq . <<<"$rows"; exit 0; fi
-{ printf 'JOB\tSTATE\tLIVE\tWAITING\tCTX\tAGE\tSTEP\n'
-  jq -r '.[] | [.job, .state, .live, (.waiting_for // "-"), (.ctx_tokens // "-" | tostring), (if .age_min == null then "-" else (.age_min | tostring) + "m" end),
+{ printf 'JOB\tSTATE\tLIVE\tWAITING\tCTX\tRL\tAGE\tSTEP\n'
+  jq -r 'def k: if . == null then "-" else (. / 1000 | floor | tostring) + "k" end;
+    .[] | [.job, .state, .live, (.waiting_for // "-"), ((.ctx_tokens | k) + "/" + (.ctx_peak | k)), (.relaunches // "-" | tostring),
+     (if .age_min == null then "-" else (.age_min | tostring) + "m" end),
      ((.step // "-") + (if .plan then "  plan:" + .plan else "" end) + (if .needs_input then "  ?? " + .needs_input else "" end))] | @tsv' <<<"$rows"; } | column -t -s$'\t'

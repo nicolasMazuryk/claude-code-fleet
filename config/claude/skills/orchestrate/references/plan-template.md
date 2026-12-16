@@ -10,7 +10,7 @@ Why, what the outcome is, source plan/task (path or TASK.md), binding rules (use
 e.g. "pushing to default branch authorized by source §0").
 
 ## Settings
-slug: <slug> · run dir: <dir> · max sessions: 8 · tick: 3m · handoff at: 180k (workers) · compact at: workers 300k, orchestrator 200k · permission mode: auto (planners: plan)
+slug: <slug> · run dir: <dir> · max sessions: 8 · tick: 3m · handoff at: 240k (workers) · compact at: workers 300k, orchestrator 200k · permission mode: auto (planners: plan)
 orchestrator: opus/medium · planner: sonnet/high · implementer: sonnet/medium · verifier: sonnet/medium
 
 ## Dependency graph
@@ -70,6 +70,9 @@ Target length 2–5k tokens.
 - **Verify = V** for any job whose result becomes public/outward-facing or is hard to undo, and for foundation jobs
   others build on; the verifier runs *before* that step or before dependents start (the implementer stops at
   `ready_for_verify`).
+- **Size:** ~30–60 min of agent work and under ~180k tokens of new context (files read, tool output, edits, test
+  logs), which leaves ~60k of headroom below the 240k handoff. A job that will need more than one handoff is split
+  into a dependency chain at a natural boundary, or marked "fan out sub-agents" when the bulk is parallel reading.
 - A job that only reads (drafts, research) still owns its output paths.
 - Cards never say 'main checkout' for repo writes. Each job writes in a worktree on orchestrator/<slug>/<job>, and the
   orchestrator fast-forwards it into the default branch after verification.
