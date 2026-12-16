@@ -3,6 +3,7 @@
 #   link    - a symlink (e.g. installed by the 'skills' CLI into ~/.agents/skills); reinstall from source
 #   synced  - pushed by claude.ai to every logged-in client; not copied, comes back after login
 # name<TAB>kind<TAB>detail
+android-widget-builder	synced	claude.ai
 built-in-browser	synced	claude.ai
 chrome-browser	synced	claude.ai
 cleanup-all-repositories-state	local	config/claude/skills/cleanup-all-repositories-state/
@@ -13,11 +14,12 @@ docx	synced	claude.ai
 find-skills	link	→ ../../.agents/skills/find-skills (source: https://github.com/vercel-labs/skills.git skills/find-skills/SKILL.md)
 google-workspace	synced	claude.ai
 import-memory	synced	claude.ai
+iphone-widget-builder	synced	claude.ai
 merge-worktree	local	config/claude/skills/merge-worktree/
-morning	synced	claude.ai
+obs-transcribe	local	config/claude/skills/obs-transcribe/
 orchestrate	local	config/claude/skills/orchestrate/
 pdf	synced	claude.ai
 pptx	synced	claude.ai
+reverse-engineer-anything	local	config/claude/skills/reverse-engineer-anything/
 skill-creator	synced	claude.ai
-update-autoresearch-worktrees	local	config/claude/skills/update-autoresearch-worktrees/
 xlsx	synced	claude.ai

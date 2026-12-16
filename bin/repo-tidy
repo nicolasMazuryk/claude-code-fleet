@@ -68,19 +68,19 @@ say() { printf '%-28s %-44s %-34s %s\n' "$1" "$2" "$3" "$4"; }
 enc() { printf '%s' "$1" | tr '/.' '--'; }
 # cwds of every running process, so a worktree someone is working in is never removed
 CWDS=$(lsof -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)
-in_use() { printf '%s\n' "$CWDS" | grep -qxF "$1" || printf '%s\n' "$CWDS" | grep -qF "$1/"; }
+in_use() { printf '%s\n' "$CWDS" | grep -xF "$1" >/dev/null || printf '%s\n' "$CWDS" | grep -F "$1/" >/dev/null; }
 
 # merged REF BASE: prints how REF is contained in BASE, or fails
 merged() {
   local tip; tip=$(git rev-parse -q --verify "$1^{commit}") || return 1
   if git merge-base --is-ancestor "$tip" "$2"; then echo ancestor; return 0; fi
   [ "$(git rev-list --count "$2..$tip")" -le "${REPO_TIDY_MAX_AHEAD:-100}" ] || return 1   # long-lived: treat as unmerged
-  if ! git cherry "$2" "$tip" | grep -q '^+'; then echo patch-equal; return 0; fi
+  if ! git cherry "$2" "$tip" | grep '^+' >/dev/null; then echo patch-equal; return 0; fi
   local t; t=$(git merge-tree --write-tree "$2" "$tip" 2>/dev/null) &&
     [ "$(printf '%s\n' "$t" | head -n1)" = "$(git rev-parse "$2^{tree}")" ] && { echo content-in-base; return 0; }
   if [ "$gh_ok" = 1 ]; then
     local name=${1#refs/heads/}; name=${name#refs/remotes/origin/}
-    gh pr list --head "$name" --state merged --json headRefOid -q '.[].headRefOid' 2>/dev/null | grep -qx "$tip" &&
+    gh pr list --head "$name" --state merged --json headRefOid -q '.[].headRefOid' 2>/dev/null | grep -x "$tip" >/dev/null &&
       { echo pr-merged; return 0; }
   fi
   return 1
@@ -90,7 +90,7 @@ busy() { local g; g=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || r
 # ignored files in worktree $1 that are neither disposable build output nor identical to the main checkout's copy ($2)
 ignored_unique() {
   git -C "$1" ls-files --others --ignored --exclude-standard --directory 2>/dev/null | while IFS= read -r f; do
-    printf '%s\n' "$f" | grep -qE "$DISPOSABLE" && continue
+    printf '%s\n' "$f" | grep -E "$DISPOSABLE" >/dev/null && continue
     [ -f "$1/$f" ] && [ -f "$2/$f" ] && cmp -s "$1/$f" "$2/$f" && continue
     echo "$f"
   done
@@ -135,7 +135,7 @@ for repo in ${repos[@]+"${repos[@]}"}; do
   repo=$(cd "$repo" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || { say "$repo" - not-a-repo skip; continue; }
   name=${repo#"$ROOT_REAL"/}; name=${name#"$HOME"/}
   [ "$(git -C "$repo" rev-parse --git-common-dir)" = .git ] || { say "$name" - is-a-linked-worktree skip; continue; }
-  if ! git -C "$repo" remote get-url origin 2>/dev/null | grep -qE "$ORIGIN_RE"; then excluded="$excluded $name"; continue; fi
+  if ! git -C "$repo" remote get-url origin 2>/dev/null | grep -E "$ORIGIN_RE" >/dev/null; then excluded="$excluded $name"; continue; fi
   cd "$repo" || continue
   if busy "$repo"; then say "$name" - merge/rebase-in-progress "skip repo"; continue; fi
   has_origin=0; git remote get-url origin >/dev/null 2>&1 && has_origin=1
@@ -144,7 +144,7 @@ for repo in ${repos[@]+"${repos[@]}"}; do
     git fetch --prune --quiet origin 2>/dev/null || { fetched=0; say "$name" origin fetch-failed "report only"; }
   fi
   gh_ok=0
-  [ $has_origin = 1 ] && command -v gh >/dev/null && git remote get-url origin | grep -q 'github\.com' && gh_ok=1
+  [ $has_origin = 1 ] && command -v gh >/dev/null && git remote get-url origin | grep 'github\.com' >/dev/null && gh_ok=1
   if [ $has_origin = 1 ]; then
     def=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null); def=${def#origin/}
     [ -n "$def" ] || for c in main master; do git rev-parse -q --verify "refs/remotes/origin/$c" >/dev/null && { def=$c; break; }; done
@@ -201,7 +201,7 @@ for repo in ${repos[@]+"${repos[@]}"}; do
   for br in $(git for-each-ref --format='%(refname:short)' refs/heads); do
     [ "$br" = "$def" ] && continue
     [ "$br" = "$cur" ] && continue   # reported with the default checkout above
-    printf '%s\n' "$checked_out" | grep -qxF "$br" && { [ $apply = 1 ] || say "$name" "branch:$br" in-a-worktree "(see worktree)"; continue; }
+    printf '%s\n' "$checked_out" | grep -xF "$br" >/dev/null && { [ $apply = 1 ] || say "$name" "branch:$br" in-a-worktree "(see worktree)"; continue; }
     if how=$(merged "refs/heads/$br" "$base"); then
       [ $safe = 1 ] || { say "$name" "branch:$br" "merged ($how), stale refs" keep; continue; }
       if [ $apply = 1 ] && ! backup "$repo" "$name" "refs/heads/$br"; then say "$name" "branch:$br" "merged ($how)" "FAILED: backup"; fail=1; continue; fi

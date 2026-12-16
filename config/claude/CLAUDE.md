@@ -15,7 +15,7 @@ Who I am, my goals and how to work with me, for every repo.
 @~/.claude/profile/me.md
 @~/.claude/profile/goals.md
 @~/.claude/profile/working-style.md
-@~/.claude/profile/environments.md
+Devices, hosts, Tailscale, cloud/Mac roles: read `~/.claude/profile/environments.md` before any fleet, ssh, cloud or iPhone task.
 
 # Browser
 - Before any browser or web-app task (sites, logins, forms, scraping, accounts), use the `browser-router` skill (plugin `browser-router`); never pick a browser tool directly.
