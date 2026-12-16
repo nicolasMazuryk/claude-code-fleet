@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# orchestrator-ctx <session_id> — context telemetry of a session from its transcript, as one JSON line:
+#   {last, peak, compactions, pre_compact_max}
+# last = context tokens of the last assistant message (input + cache_read + cache_creation); peak = max over every
+# assistant message and every compaction's compactMetadata.preTokens; compactions = number of system/compact_boundary
+# entries; pre_compact_max = largest preTokens (null without a compaction). No transcript → every field null.
+# orchestrator-ctx --record <run-dir> <status-id> <session_name> <session_id> — same output, and also merges the
+# numbers into <run-dir>/jobs/<status-id>/context.json:
+#   {sessions: {<session_name>: {session_id, peak, last, compactions, reason, first_seen, last_seen}}}
+# peak/compactions never decrease; reason comes from the status.json sessions[] entry (orchestrator-launch --reason).
+# The file is separate from status.json (workers write that one) and is written only by the orchestrator
+# (orchestrator-status, orchestrator-cleanup) through a temp file + mv.
+set -euo pipefail
+usage() { echo "usage: orchestrator-ctx <session_id> | --record <run-dir> <status-id> <session_name> <session_id>" >&2; exit 2; }
+
+ctx() { # ctx <session_id> → JSON line
+  local f
+  f=$(find "$HOME/.claude/projects" -name "$1.jsonl" -print -quit 2>/dev/null || true)
+  [ -n "$f" ] || { echo '{"last":null,"peak":null,"compactions":null,"pre_compact_max":null}'; return; }
+  # grep first: only usage and boundary lines reach jq, so a large transcript stays fast
+  { grep -E '"usage"|"compact_boundary"' "$f" || true; } | jq -R -n -c '
+    def mx(a; b): if a == null then b elif b == null then a elif a > b then a else b end;
+    reduce (inputs | fromjson? | objects) as $e ({last: null, peak: null, compactions: 0, pre_compact_max: null};
+      if $e.type == "assistant" and ($e.isSidechain != true) and ((($e.message | objects | .usage) // null) != null) then
+        ($e.message.usage | (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)) as $t
+        | .last = $t | .peak = mx(.peak; $t)
+      elif $e.type == "system" and $e.subtype == "compact_boundary" then
+        (($e.compactMetadata | objects | .preTokens) // null) as $p
+        | .compactions += 1 | .peak = mx(.peak; $p) | .pre_compact_max = mx(.pre_compact_max; $p)
+      else . end)'
+}
+
+[ $# -ge 1 ] || usage
+if [ "$1" != --record ]; then [ $# -eq 1 ] || usage; ctx "$1"; exit 0; fi
+[ $# -eq 5 ] || usage
+run=$(cd "$2" && pwd) id=$3 name=$4 sid=$5
+[ -n "$sid" ] && [ -n "$name" ] || usage
+c=$(ctx "$sid"); d="$run/jobs/$id"; mkdir -p "$d"
+reason=initial
+if [ -s "$d/status.json" ]; then
+  reason=$(jq -r --arg sid "$sid" '[(.sessions // []) | to_entries[] | select(.value.session_id == $sid)] | last
+    | if . == null then "initial" else (.value.reason // (if .key == 0 then "initial" else "relaunch" end)) end' \
+    "$d/status.json")
+fi
+cur='{}'; [ -s "$d/context.json" ] && cur=$(cat "$d/context.json")
+tmp=$(mktemp "$d/.context.XXXXXX")
+jq --arg n "$name" --arg sid "$sid" --arg r "$reason" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson c "$c" '
+  .sessions = (.sessions // {})
+  # a name reused by another session (a retried launch) gets its own key: <name>@<session_id prefix>
+  | (if (.sessions[$n].session_id // $sid) == $sid then $n else $n + "@" + $sid[0:8] end) as $n
+  | .sessions[$n] = ((.sessions[$n] // {first_seen: $t}) as $o | $o + {
+      session_id: $sid, reason: $r, last: ($c.last // $o.last), peak: ([$o.peak, $c.peak] | max),
+      compactions: ([$o.compactions, $c.compactions] | max), last_seen: $t })' <<<"$cur" >"$tmp" && mv "$tmp" "$d/context.json"
+echo "$c"

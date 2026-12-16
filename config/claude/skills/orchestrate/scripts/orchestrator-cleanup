@@ -5,7 +5,8 @@
 # --all is the per-tick sweep: every done id of the run (role ids first), never the orchestrator row.
 # Gates (exit 3, nothing touched): the id's state is done; no session busy or waiting; for a base id, a recorded
 # merged_sha is an ancestor of the default branch. In --all a refusal is printed and retried next tick (exit 0).
-# Per session: `claude stop` (if it has a pid), then `claude rm`. Never passes --discard-unpushed
+# Per session: `claude stop` (if it has a pid), its final context numbers into jobs/<id>/context.json
+# (orchestrator-ctx --record), then `claude rm`. Never passes --discard-unpushed
 # or --force-remove-worktree: an rm refusal keeps the session stopped, prints `kept <name>: <reason>`, exit 4.
 # Prints `removed|kept|absent <name> <id>` per session (`would-remove` with --dry-run). Idempotent.
 set -euo pipefail
@@ -13,7 +14,7 @@ usage() { echo "usage: orchestrator-cleanup <run-dir> <id>|--all [--dry-run]" >&
 [ $# -ge 2 ] && [ $# -le 3 ] || usage
 run=$(cd "$1" && pwd) target=$2 dry=0
 [ $# -eq 3 ] && { [ "$3" = --dry-run ] || usage; dry=1; }
-slug=$(basename "$run")
+slug=$(basename "$run"); S=$(cd "$(dirname "$0")" && pwd)
 agents=$(claude agents --json --all) || { echo "orchestrator-cleanup: claude agents --json --all failed" >&2; exit 1; }
 
 role() { case $1 in P-*|V-*|PV-*) return 0 ;; *) return 1 ;; esac; }
@@ -24,6 +25,19 @@ default_branch() { # local default branch of repo $1 (origin/HEAD, else main, el
     [ -n "$c" ] && git -C "$1" rev-parse --verify --quiet "refs/heads/$c" >/dev/null && { echo "$c"; return; }
   done
   return 1
+}
+
+# owner_id <fam> <job> <name> <short id> <session_id> → the status id a session belongs to: the family member whose
+# status.json records it (current or sessions[]), else the id in its <slug>-<id>(-r<n>)? name, else <job>
+owner_id() {
+  local p s n=$3
+  for p in $1; do
+    p=${p#=}; s="$run/jobs/$p$2/status.json"
+    [ -s "$s" ] && jq -e --arg i "$4" --arg sid "$5" '[.short_id, .session_id, ((.sessions // [])[] | .id, .session_id)]
+      | any(. != null and . != "" and (. == $i or . == $sid))' "$s" >/dev/null 2>&1 && { echo "$p$2"; return; }
+  done
+  n=${n#"$slug"-}; n=$(sed -E 's/-r[0-9]+$//' <<<"$n")
+  if [ "$n" != "$3" ] && [ -d "$run/jobs/$n" ]; then echo "$n"; else echo "$2"; fi
 }
 
 # clean_id <id> → 0 ok, 3 refused, 4 kept; prints one line per session
@@ -55,10 +69,12 @@ clean_id() {
   [ -z "$active" ] || { echo "refuse $job: session busy or waiting: $(echo "$active" | paste -sd, -)"; return 3; }
   jq -r --argjson s "$rows" '.[] | select(. as $h | $s | any(.id == $h.id or .sessionId == $h.session_id) | not)
     | "absent \(.name // "-") \(.id // .session_id)"' <<<"$hist"
-  while IFS=$'\t' read -r id name pid; do
+  while IFS=$'\t' read -r id name pid sid; do
     [ -n "$id" ] || continue
     if [ "$dry" = 1 ]; then echo "would-remove $name $id"; continue; fi
     [ "$pid" = null ] || claude stop "$id" >/dev/null 2>&1 || true
+    [ "$sid" = - ] || "$S/orchestrator-ctx" --record "$run" "$(owner_id "$fam" "$job" "$name" "$id" "$sid")" "$name" "$sid" \
+      >/dev/null 2>&1 || true
     if msg=$(claude rm "$id" 2>&1); then
       echo "removed $name $id"
       agents=$(jq -c --arg i "$id" 'map(select(.id != $i))' <<<"$agents")
@@ -66,7 +82,7 @@ clean_id() {
     else
       echo "kept $name: $(echo "$msg" | tr '\n' ' ' | sed 's/ *$//')"; rc=4
     fi
-  done < <(jq -r '.[] | [.id, (.name // "-"), (.pid // "null" | tostring)] | @tsv' <<<"$rows")
+  done < <(jq -r '.[] | [.id, (.name // "-"), (.pid // "null" | tostring), (.sessionId // "-")] | @tsv' <<<"$rows")
   if [ "$removed" != '[]' ]; then
     tmp=$(mktemp "$run/jobs/$job/.status.XXXXXX")
     jq --argjson r "$removed" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

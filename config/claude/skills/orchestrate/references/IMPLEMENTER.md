@@ -15,7 +15,7 @@ on jobs the orchestrator judged independent of yours. Status tool: `S=~/.claude/
 3. **Start:** `$S/orchestrator-set-status <RUN_DIR> <job> running "start"`. Install dependencies with the repo's
    lockfile command first. Work in the isolation the card names (worktree/branch `orchestrator/<SLUG>/<job>`/dir).
 4. **Checkpoint after every step** into `<RUN_DIR>/jobs/<job>/handoff.md`, then
-   `$S/orchestrator-set-status ... running "<step>"`. At ~180k context tokens the orchestrator sends **Planned
+   `$S/orchestrator-set-status ... running "<step>"`. At ~240k context tokens the orchestrator sends **Planned
    handoff**. Your session then ends and a fresh session continues from handoff.md alone. Auto-compaction at 300k is
    only a safety net. Anything not in handoff.md is lost. Keep these sections, rewritten in place (current truth, not a diary):
    - **Goal:** the card in one or two lines and its acceptance checks.

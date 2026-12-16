@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
-# orchestrator-launch [--plan] <run-dir> <job> <cwd> <model> <effort> <prompt> [compact_at] — start a background Claude
+# orchestrator-launch [--plan] [--reason R] <run-dir> <job> <cwd> <model> <effort> <prompt> [compact_at] — start a background Claude
 # Code session for a job and record session_name/session_id/short_id/cwd in jobs/<job>/status.json; every launch is
 # also appended to .sessions[] (relaunch history, used by orchestrator-cleanup). A queued or done status id (a
 # re-verify V-<job>, a Revise planner P-<job>) becomes running, so the per-tick cleanup sweep leaves the new session be.
 # --plan starts it in plan mode (planner sessions P-<job>); otherwise the permission mode is auto.
+# --reason initial|handoff|revise|reverify|death|answer (default initial): why this session starts, stored as .reason on
+# its sessions[] entry (context telemetry: orchestrator-status --context).
 # Name: <slug>-<job>[-r<n> on relaunch]. Workers auto-compact at <compact_at> (default 300k, a safety net); the
-# orchestrator plans a fresh relaunch at 180k. Every session gets a SessionStart(compact) hook that re-injects its run
+# orchestrator plans a fresh relaunch at 240k. Every session gets a SessionStart(compact) hook that re-injects its run
 # context (orchestrator-recontext).
 set -euo pipefail
-mode=auto; [ "${1:-}" = --plan ] && { mode=plan; shift; }
-[ $# -ge 6 ] && [ $# -le 7 ] || {
-  echo "usage: orchestrator-launch [--plan] <run-dir> <job> <cwd> <model> <effort> <prompt> [compact_at]" >&2; exit 2; }
+usage() {
+  echo "usage: orchestrator-launch [--plan] [--reason initial|handoff|revise|reverify|death|answer] <run-dir> <job> <cwd> <model> <effort> <prompt> [compact_at]" >&2
+  exit 2; }
+mode=auto reason=initial
+while [ $# -gt 0 ]; do
+  case $1 in
+    --plan) mode=plan; shift ;;
+    --reason) [ $# -ge 2 ] || usage; reason=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+case $reason in initial|handoff|revise|reverify|death|answer) ;; *) usage ;; esac
+[ $# -ge 6 ] && [ $# -le 7 ] || usage
 run=$(cd "$1" && pwd) job=$2 cwd=$3 model=$4 effort=$5 prompt=$6 compact=${7:-300k}
 S=$(cd "$(dirname "$0")" && pwd)
 slug=$(basename "$run"); f="$run/jobs/$job/status.json"; mkdir -p "$run/jobs/$job"
@@ -23,14 +35,15 @@ out=$(cd "$cwd" && claude --bg -n "$name" --model "$model" --effort "$effort" --
 sess=""; for _ in 1 2 3 4 5 6 7 8 9 10; do
   sess=$(claude agents --json 2>/dev/null | jq -c --arg n "$name" '[.[] | select(.name == $n)] | last // empty')
   [ -n "$sess" ] && break; sleep 1; done
-sid=$(jq -r '.sessionId // empty' <<<"${sess:-{\}}"); short=$(jq -r '.id // empty' <<<"${sess:-{\}}")
+[ -n "$sess" ] || sess='{}'
+sid=$(jq -r '.sessionId // empty' <<<"$sess"); short=$(jq -r '.id // empty' <<<"$sess")
 [ -n "$short" ] || short=$(grep -oE '\b[0-9a-f]{8}\b' <<<"$out" | head -1 || true)
 tmp=$(mktemp "$run/jobs/$job/.status.XXXXXX")
 jq --arg n "$name" --arg sid "$sid" --arg id "$short" --arg c "$cwd" --arg m "$model" --arg e "$effort" \
-   --arg k "$compact" --arg pm "$mode" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+   --arg k "$compact" --arg pm "$mode" --arg r "$reason" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   '.session_name=$n | .session_id=$sid | .short_id=$id | .cwd=$c | .model=$m | .effort=$e | .compact_at=$k | .permission_mode=$pm
    | .launches=((.launches // 0) + 1) | .launched_at=$t
-   | .sessions=((.sessions // []) + [{name: $n, id: $id, session_id: $sid, launched_at: $t}])
+   | .sessions=((.sessions // []) + [{name: $n, id: $id, session_id: $sid, launched_at: $t, reason: $r}])
    | (if (.state // "queued") == "queued" or .state == "done" then .state="running" | .step="launched" | .updated_at=$t else . end)' \
   "$f" >"$tmp" && mv "$tmp" "$f"
 echo "launched $name id=${short:-?} session=${sid:-?}"

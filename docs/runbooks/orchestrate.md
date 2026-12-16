@@ -9,6 +9,29 @@ planner/implementer/verifier is a `claude --bg` session named `<slug>-[P-|V-|PV-
 - `$S/orchestrator-status <run-dir>`: orchestrator row, then one row per job (state, live, waiting-for, context).
 - `claude attach <slug>-orchestrator`; `<run-dir>/ORCHESTRATOR.md` (Resume pointer, Log, Open items).
 
+## Context usage
+Workers (planner/implementer/verifier) are relaunched fresh from their handoff files at 240k context tokens
+(`handoff_at`); auto-compaction at 300k is a safety net. The orchestrator compacts at 200k and never hands off. Cards
+are sized for under ~180k tokens of new context, so a job normally finishes in one session; a status id's 2nd handoff
+relaunch is Logged `oversized <job>` and listed in REPORT.md for the next planning round.
+
+Every run keeps the numbers needed to tune these limits:
+- `orchestrator-status <run-dir>`: `CTX` is `current/peak` (k tokens) of each live session, `RL` the relaunches of the
+  status id. `--json` adds `ctx_tokens`, `ctx_peak`, `compactions`, `relaunches`.
+- `jobs/<id>/context.json`: one entry per session name, `{session_id, peak, last, compactions, reason, first_seen,
+  last_seen}`. Written every tick for live sessions (by orchestrator-status) and once more right before
+  `claude rm` (by orchestrator-cleanup), so it survives session removal. Only the orchestrator writes it.
+- `orchestrator-status <run-dir> --context [--json]`: per job, sessions, relaunches, relaunches by reason
+  (`handoff`, `death`, `revise`, `reverify`, `answer`, or `relaunch` for sessions launched before reasons were
+  recorded), max peak and total compactions. REPORT.md carries this table under "Context usage".
+- `orchestrator-ctx <session_id>`: `{last, peak, compactions, pre_compact_max}` for any session transcript.
+
+Reading the peaks when tuning `handoff_at`:
+- Peaks of finished jobs cluster well below `handoff_at` and `handoff:N` is rare: the limit is fine.
+- Many `handoff:1` with peaks right at `handoff_at`: cards are too big (split them) before the limit is raised.
+- `compactions > 0` on a worker: the 300k safety net fired, so a planned handoff was missed or too late; check the
+  tick Log for `handoff_timeout`.
+
 ## Session cleanup
 Sessions are removed continuously during the run, not at the end: every tick runs the sweep
 `orchestrator-cleanup <run-dir> --all` (tick step 6), which stops and removes each session whose status id is `done`

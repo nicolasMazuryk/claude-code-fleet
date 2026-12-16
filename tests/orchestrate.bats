@@ -256,3 +256,92 @@ running_job_setup() {
   run "$S/orchestrator-set-status" "$R" J1 done x --field nokey
   [ "$status" -eq 2 ]
 }
+
+# context telemetry: a transcript with usage 53000, a compaction from 90000, a sidechain usage (ignored), then 30000
+ctx_transcript() {
+  printf '%s\n' \
+    '{"type":"user","message":{"content":"usage"}}' \
+    '{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":2000}}}' \
+    '{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":90000}}' \
+    '{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":500000}}}' \
+    '{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":29990}}}' > "$P/$1.jsonl"
+}
+
+@test "orchestrator-ctx: last, peak incl. preTokens, compactions; no transcript is all null" {
+  ctx_transcript sid-x
+  run "$S/orchestrator-ctx" sid-x
+  [ "$status" -eq 0 ]
+  jq -e '. == {last: 30000, peak: 90000, compactions: 1, pre_compact_max: 90000}' <<<"$output"
+  run "$S/orchestrator-ctx" nope
+  jq -e '. == {last: null, peak: null, compactions: null, pre_compact_max: null}' <<<"$output"
+}
+
+@test "orchestrator-launch: --reason is stored on the sessions[] entry; default initial; unknown reason is usage" {
+  cleanup_setup
+  { row J5 j0000000 working 20; row J5-r1 j1111111 working 21; row J5-r2 j2222222 working 22; } | jq -s . > "$CL/agents.json"
+  "$S/orchestrator-launch" "$R" J5 "$BATS_TEST_TMPDIR" sonnet medium go
+  "$S/orchestrator-launch" --reason handoff "$R" J5 "$BATS_TEST_TMPDIR" sonnet medium go
+  "$S/orchestrator-launch" --plan --reason revise "$R" J5 "$BATS_TEST_TMPDIR" sonnet medium go
+  jq -e '[.sessions[].reason] == ["initial", "handoff", "revise"] and .permission_mode == "plan"
+    and .sessions[2].id == "j2222222"' "$R/jobs/J5/status.json"
+  run "$S/orchestrator-launch" --reason bogus "$R" J5 "$BATS_TEST_TMPDIR" sonnet medium go
+  [ "$status" -eq 2 ]
+}
+
+@test "orchestrator-status: records live sessions in context.json, idempotently; rows carry peak and relaunches" {
+  cleanup_setup
+  row J5-r1 j1111111 working 21 | jq -s . > "$CL/agents.json"
+  mkdir -p "$R/jobs/J5"
+  jq -n --arg s "$slug" '{job: "J5", state: "running", session_name: ($s + "-J5-r1"), session_id: "sid-j1111111",
+    launches: 2, sessions: [{name: ($s + "-J5"), session_id: "sid-j0"}, {name: ($s + "-J5-r1"), session_id: "sid-j1111111",
+    reason: "handoff"}]}' > "$R/jobs/J5/status.json"
+  ctx_transcript sid-j1111111
+  run "$S/orchestrator-status" "$R" --json
+  [ "$status" -eq 0 ]
+  jq -e '.[] | select(.job == "J5") | .ctx_tokens == 30000 and .ctx_peak == 90000 and .compactions == 1
+    and .relaunches == 1' <<<"$output"
+  f="$R/jobs/J5/context.json"
+  jq -e --arg n "$slug-J5-r1" '(.sessions | keys) == [$n] and .sessions[$n].peak == 90000
+    and .sessions[$n].reason == "handoff" and .sessions[$n].session_id == "sid-j1111111"' "$f"
+  [ ! -e "$R/jobs/J1/context.json" ] # J1's sessions are not live
+  before=$(jq -S 'del(.sessions[].last_seen)' "$f")
+  run "$S/orchestrator-status" "$R"
+  [[ $output == *"J5"*"30k/90k"* ]]
+  [ "$(jq -S 'del(.sessions[].last_seen)' "$f")" = "$before" ]
+  # another session under the same name gets its own key
+  "$S/orchestrator-ctx" --record "$R" J5 "$slug-J5-r1" sid-other >/dev/null
+  jq -e --arg n "$slug-J5-r1" '(.sessions | length) == 2 and .sessions[$n + "@sid-othe"].session_id == "sid-other"
+    and .sessions[$n].peak == 90000' "$f"
+}
+
+@test "orchestrator-cleanup: records each session's final context before claude rm" {
+  cleanup_setup
+  ctx_transcript sid-a1111111
+  "$S/orchestrator-cleanup" "$R" J1 >/dev/null
+  f="$R/jobs/J1/context.json"
+  jq -e --arg n "$slug-J1" '.sessions[$n].peak == 90000 and .sessions[$n].compactions == 1 and (.sessions | length) == 5' "$f"
+  # a family member with its own status dir gets its own context.json
+  jq -e --arg n "$slug-P-J1" '(.sessions | keys) == [$n]' "$R/jobs/P-J1/context.json"
+  grep -qx 'claude rm a1111111' "$CL/calls"
+}
+
+@test "orchestrator-status --context: per-job summary from context.json and sessions[] history" {
+  mkdir -p "$R/jobs/J7"
+  echo '{"job":"J7","sessions":[{"name":"x-J7"},{"name":"x-J7-r1","reason":"handoff"},{"name":"x-J7-r2","reason":"handoff"},{"name":"x-J7-r3","reason":"death"}]}' \
+    > "$R/jobs/J7/status.json"
+  echo '{"sessions":{"x-J7":{"peak":241000,"compactions":0,"reason":"initial"},"x-J7-r1":{"peak":250000,"compactions":1,"reason":"handoff"}}}' \
+    > "$R/jobs/J7/context.json"
+  # J8: a retried launch reused the name; numbers match by session_id
+  mkdir -p "$R/jobs/J8"
+  echo '{"job":"J8","sessions":[{"name":"x-J8","session_id":"a"},{"name":"x-J8","session_id":"b"}]}' > "$R/jobs/J8/status.json"
+  echo '{"sessions":{"x-J8":{"session_id":"b","peak":100,"compactions":0}}}' > "$R/jobs/J8/context.json"
+  run "$S/orchestrator-status" "$R" --context --json
+  [ "$status" -eq 0 ]
+  jq -e '.[] | select(.job == "J7") == {job: "J7", sessions: 4, relaunches: 3, by_reason: "death:1 handoff:2",
+    peak: 250000, compactions: 1}' <<<"$output"
+  jq -e '.[] | select(.job == "J8") == {job: "J8", sessions: 2, relaunches: 1, by_reason: "relaunch:1", peak: 100,
+    compactions: 0}' <<<"$output"
+  run "$S/orchestrator-status" "$R" --context
+  [[ ${lines[0]} == JOB*SESSIONS*RELAUNCHES*BY_REASON*PEAK*COMPACTIONS ]]
+  [[ $output == *"J7"*"4"*"3"*"death:1 handoff:2"*"250000"*"1"* ]]
+}
