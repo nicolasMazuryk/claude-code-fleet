@@ -8,6 +8,23 @@ planner/implementer/verifier is a `claude --bg` session named `<slug>-[P-|V-|PV-
 `S=~/.claude/skills/orchestrate/scripts`
 - `$S/orchestrator-status <run-dir>`: orchestrator row, then one row per job (state, live, waiting-for, context).
 - `claude attach <slug>-orchestrator`; `<run-dir>/ORCHESTRATOR.md` (Resume pointer, Log, Open items).
+- `<run-dir>/events.log`: one line per worker state the orchestrator acts on (`<UTC> <job> <state> <step>`).
+
+## Event-driven ticks
+The orchestrator ticks when something happens, not on a poll. `orchestrator-set-status` appends every actionable state
+(`plan_ready blocked ready_for_verify verify_pass verify_fail done failed`) to `events.log`. The orchestrator runs
+`$S/orchestrator-watch <run-dir>` under the Monitor tool; it prints one line per new event, per session transition
+(`waiting` on a prompt such as a planner's ExitPlanMode, `idle`, `done`, `stopped`, `absent` while running = died) and
+per finished CI run on a recorded PR (`ci <job> <pr> pass|fail`), and each line wakes the orchestrator for a tick. A
+15-minute cron heartbeat catches stalls and a dead watcher. Workers never wait on CI; the orchestrator does, through
+the watcher.
+
+Check by hand: `$S/orchestrator-watch <run-dir> --once` prints what changed since the last pass (state in
+`<run-dir>/.watch-state.json`; delete it to replay the whole events.log).
+
+Job tiers (card column `Tier`): `S` implementer only, checked by CI + `$S/orchestrator-writeset <repo> <base> <head>
+<globs>`; `M` inline plan in the implementer session + one verifier; `L` planner + plan review + implementer +
+verifier. Verifiers FAIL only on blocking findings; follow-ups go to REPORT.md.
 
 ## Context usage
 Workers (planner/implementer/verifier) are relaunched fresh from their handoff files at 240k context tokens

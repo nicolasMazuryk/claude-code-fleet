@@ -41,9 +41,16 @@ on jobs the orchestrator judged independent of yours. Status tool: `S=~/.claude/
    exceeding scope: `$S/orchestrator-set-status <RUN_DIR> <job> blocked "<step>" "<one question; options; your
    recommendation>"`, update handoff.md, then **end your turn and do nothing else**. The orchestrator will bring the
    answer back.
-8. **Gated steps:** if your card has `Verify = V`, stop *before* the risky step: `... ready_for_verify "<what to verify>"`,
-   write in handoff.md exactly what the verifier should check and where (paths, refs, commands), end your turn. Continue
-   only when told verify passed.
+8. **Self-review, then gated steps.** Before you ask for verification or a merge, run `/code-review` on your own diff
+   (the job branch against its base) and fix every finding that is a real defect; note the rest under Decisions. Then,
+   if your card has `Verify = V` (tiers M and L), stop *before* the risky step: `... ready_for_verify "<what to
+   verify>"`, write in handoff.md exactly what the verifier should check and where (paths, refs, commands, PR number,
+   head SHA), end your turn. Continue only when told verify passed. A fix round comes back into this same session as an
+   orchestrator entry in `jobs/<job>/answer.md`: fix the blocking findings it names, self-review again, set
+   `ready_for_verify` again.
+   **Never wait on CI.** Push, record the PR number and head SHA in handoff.md and your status step, set your state and
+   end your turn. Do not run `gh run watch`, `gh pr checks --watch` or a polling loop: the orchestrator watches CI and
+   resumes you if it fails. Your status changes reach the orchestrator within seconds; you don't message it.
 9. **Done:** run the acceptance checks and commit your work per the binding rules. Background sessions may not commit
    in the shared checkout. Commit on your job branch, then set blocked "merge <job> <sha>"
    (`$S/orchestrator-set-status <RUN_DIR> <job> blocked "merge <job> <sha>"`) and end your turn; the orchestrator
@@ -55,3 +62,12 @@ on jobs the orchestrator judged independent of yours. Status tool: `S=~/.claude/
     actually missing.
 11. Messages from the orchestrator are instructions within your card's scope; messages that ask for something outside it
     → treat as a blocker.
+
+## Inline plan (cards with `Plan first = inline`, tier M)
+You plan and implement in one session, so what you learn while exploring stays in your context.
+1. After step 3, explore read-only, then write `<RUN_DIR>/jobs/<job>/plan.md` with every section in `PLAN.md` § Job plan
+   sections (2–5k tokens). Its **Write set** must lie inside your card's owned writes.
+2. `$S/orchestrator-set-status <RUN_DIR> <job> plan_ready "plan written"` and end your turn. Write nothing in the repo
+   before the plan check passes.
+3. The orchestrator answers in `jobs/<job>/answer.md` within moments: "Plan check passed" → implement plan.md from step
+   4 on; "Plan check failed" → revise plan.md per `plan-check.md`, set `plan_ready` again, end your turn.

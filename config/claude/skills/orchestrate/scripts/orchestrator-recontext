@@ -31,8 +31,9 @@ case $job in
 This session is the orchestrator (session $slug-orchestrator). It does no implementation; all run state lives in files.
 The conversation summary above may be incomplete. Before the next action this session re-reads, in order:
 $(dirname "$S")/SKILL.md (Run mode + Non-negotiables), $(dirname "$S")/references/tick.md, $run/ORCHESTRATOR.md
-(Resume pointer first), $run/PLAN.md. The monitor loop runs "Run one orchestrator tick for $run"; if CronList shows no
-such task and the run is not finished or paused for the user, the loop is re-armed per SKILL.md Run mode step 2.
+(Resume pointer first), $run/PLAN.md. Ticks are event-driven: a Monitor runs "orchestrator-watch $run" and a 15m
+heartbeat runs "Run one orchestrator tick for $run". If either is missing (CronList; no live watcher Monitor) and the
+run is not finished or paused for the user, re-arm it per SKILL.md Run mode step 2.
 TXT
     section "ORCHESTRATOR.md" "$run/ORCHESTRATOR.md" 200
     printf '\n### orchestrator-status\n'; "$S/orchestrator-status" "$run" 2>&1 || true ;;

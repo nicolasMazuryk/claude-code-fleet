@@ -1,10 +1,16 @@
-# Orchestrator tick (run every 3 minutes)
+# Orchestrator tick (on every watcher event, plus a 15-minute heartbeat)
 
 `S=~/.claude/skills/orchestrate/scripts`, `R=<run-dir>`.
+
+A tick runs when the `orchestrator-watch` Monitor prints a line (`event …`, `session …`, `ci …`) and on the heartbeat.
+Act on the lines that woke you first; the full observe below catches everything else. Each tick acts on every
+actionable item it finds, so a batch of events needs one tick, not one per line.
 
 1. **Observe.** `$S/orchestrator-status $R --json`. Row `orchestrator` is this session; every other row is a job with
    `role`, `live` (busy/idle/waiting/absent), `waiting_for`, `ctx_tokens`, `ctx_peak`, `compactions`, `relaunches`, `state`, `step`, `age_min`, `needs_input`,
    and for live planners `plan` (ready/asking/none). Also check `jobs/*/answer.md` newer than the job's last resume.
+   If the watcher Monitor is not live (it expired or died), re-arm it now (SKILL.md Run mode step 2).
+   Bookkeeping writes this session makes with `orchestrator-set-status` pass `--no-notify`, so they don't wake it.
 
 2. **Human input needed.** Triggers: `state == blocked` (except a merge request, below); `waiting_for` mentions a permission prompt (except a planner
    with `plan: ready`, which waits on ExitPlanMode and is handled in step 5); or the transcript
@@ -22,12 +28,22 @@
      <session_id> --bg "Read <R>/jobs/<job>/answer.md and continue from handoff.md."` (same never-resume-running rule).
      If resume fails or exit 3, relaunch fresh with `orchestrator-launch --reason answer` using the Resume prompt. Re-arm the loop if
      it was paused for this answer.
-   - **Merge requests** (`state == blocked`, step `merge <job> <sha>`) are not a human decision. Check that `<sha>` is
-     the tip of `orchestrator/<slug>/<job>`, that the job's verifier PASSed on it (when the card has Verify = V), and
-     that the default branch's checkout is clean. Then `git -C <repo> merge --ff-only <sha>` in that checkout, record
-     it with `$S/orchestrator-set-status $R <job> blocked "merge <job> <sha>" --field merged_sha=<sha> --field
-     merged_repo=<repo>` (orchestrator-cleanup checks it), Log it, and resume the session with `Merged <sha> into <branch>; continue from handoff.md.` A dirty checkout or a
-     non-fast-forward is a normal block (above).
+   - **Merge requests** (`state == blocked`, step `merge <job> <sha>`) are not a human decision, and nobody adds a
+     review label: the orchestrator merges as soon as the job's verification passes. Check that `<sha>` is the tip of
+     `orchestrator/<slug>/<job>` (or the PR head), and that verification passed **on that sha**: the verifier PASS
+     (Verify = V), or for an S job CI green on the head plus `$S/orchestrator-writeset <repo> <default-branch> <sha>
+     <card write globs>` = `ok`. When the job has a PR, CI must be green on its head (the watcher's `ci <job> <pr>
+     pass`); merge through the repo's merge command when it has one (it re-checks CI and the verifier status), else
+     `git -C <repo> merge --ff-only <sha>` in a clean default-branch checkout. Record it with
+     `$S/orchestrator-set-status $R <job> blocked "merge <job> <sha>" --field merged_sha=<sha> --field
+     merged_repo=<repo> --no-notify` (orchestrator-cleanup checks it), Log it, resume the session with `Merged <sha>
+     into <branch>; continue from handoff.md.`, and **launch the dependents it unblocks in this same tick** (step 5).
+     A dirty checkout, a non-fast-forward, red CI or a refused merge command is a normal block (above).
+   - **CI is the orchestrator's wait.** When a job reports a PR (handoff.md or its step text), record it once:
+     `$S/orchestrator-set-status $R <job> <same state> "<same step>" --field pr=<N> --field pr_repo=<owner/repo>
+     --no-notify`. The watcher then emits `ci <job> <N> pass|fail` when CI finishes on that PR. No session waits on CI:
+     a `fail` resumes the implementer (`orchestrator-answer --from orchestrator`) with the failing check names and
+     `gh run view --log-failed` pointer.
 
 3. **Context: planned handoff and compaction.** Workers (planner/implementer/verifier) launch with
    `--autocompact <compact_at>` (workers' value in PLAN.md `## Settings`, default 300k), which is only a safety net. The
@@ -82,19 +98,33 @@
 
 5. **Gates and dispatch.** Every launch takes its role's model/effort from PLAN.md `## Settings` (orchestrator,
    planner, implementer, verifier), never a hard-coded value.
-   - `ready_for_verify` → enqueue verifier `V-<job>` (verifiers jump the queue). A launch after an earlier FAIL is a
-     re-verify: `orchestrator-launch --reason reverify`.
-   - Verifier finished: read `jobs/<job>/verify-report.md`. PASS → set job `verify_pass` and resume the implementer
-     with "Verify passed; continue with the gated step." FAIL → resume the implementer with "Verify failed; read
-     verify-report.md, fix, then set ready_for_verify again." Third FAIL → block and ask the user.
+   - `ready_for_verify` → by tier. **M/L** (Verify = V): enqueue verifier `V-<job>` (verifiers jump the queue); a
+     launch after an earlier FAIL is a re-verify: `orchestrator-launch --reason reverify`. **S**: no verifier session;
+     run `orchestrator-writeset` on the head, wait for the watcher's `ci` line on its PR, then set `verify_pass`
+     (`--no-notify`) or resume the implementer with the stray paths / failing checks.
+   - Verifier finished: read `jobs/<job>/verify-report.md`. PASS (with or without non-blocking follow-ups) → set job
+     `verify_pass` (`--no-notify`), copy its Follow-ups into `ORCHESTRATOR.md` Open items (REPORT.md lists them; they
+     never go back to the implementer), and resume the implementer with "Verify passed; continue with the gated
+     step." FAIL (blocking findings only, VERIFIER.md) → `$S/orchestrator-answer --from orchestrator $R <job> "Verify
+     failed; read <R>/jobs/<job>/verify-report.md, fix the blocking findings, self-review, then set ready_for_verify
+     again."` This resumes the same implementer session with its context warm; relaunch fresh from handoff.md only on
+     exit 3. Third FAIL → block and ask the user.
    - `done` / `failed` → free the slot; `failed` means block-and-ask unless the plan says otherwise.
      Its sessions are removed by the cleanup sweep (step 6) once its merge has landed.
-   - **Plan-first jobs** (`Plan first` = `yes` or `yes+review`) go queued → `planning` → `plan_ready` →
+   - **Inline-plan jobs** (tier M, `Plan first` = `inline`) launch an implementer with Launch (implementer, inline
+     plan). It writes `jobs/<job>/plan.md` with the Job plan sections and sets `plan_ready` (an event). Run the plan
+     check (3. below) at once: PASS → `$S/orchestrator-answer --from orchestrator $R <job> "Plan check passed;
+     implement jobs/<job>/plan.md."` (job `plan_approved`, same warm session); FAIL → the same command with "Plan
+     check failed; revise per <R>/jobs/<job>/plan-check.md and set plan_ready again." Second FAIL → block. For the
+     parallel-safety test the job's write set is its card's until plan.md exists, then plan.md's.
+   - **Planner jobs** (tier L, `Plan first` = `yes` or `yes+review`) go queued → `planning` → `plan_ready` →
      `plan_approved` → implementer. A `yes*` implementer launches only from an approved `jobs/<job>/plan.md`.
      1. **Launch planner** when launchable conditions 1–3 and 5 hold (condition 4 is skipped: the planner is
         read-only). It counts toward the session cap. `$S/orchestrator-launch --plan $R P-<job> <cwd> <planner model>
         <planner effort> "<Launch (planner)>" <compact_at>`, then set the job `planning`.
-     2. **Each live planner, every tick:** read its `plan` field in orchestrator-status.
+     2. **Each live planner, every tick** (a `session P-<job> … waiting waiting_for=…ExitPlanMode…` line from the
+        watcher means it is ready now: handle it in this tick, never the next): read its `plan` field in
+        orchestrator-status.
         - `ready` with a `handoff_sent` Logged for this planner session: take the plan-draft path in step 3 instead.
         - `ready`: run `$S/orchestrator-plan $R <job>` (writes `jobs/<job>/plan.md`), then `claude stop <id>`.
           Stopping rejects the plan; the orchestrator never approves ExitPlanMode. Set `P-<job> done "plan written"`
@@ -109,12 +139,23 @@
         does not authorize; every acceptance check is covered. Write `jobs/<job>/plan-check.md` (`PASS`/`FAIL` on the
         first line, one line per check). FAIL → relaunch the planner once (`P-<job>` gets `-r<n>`) with the
         Revise prompt and `--plan --reason revise`; a second FAIL blocks the job and asks the user.
-     4. **Plan review.** `yes+review`: after the check passes, enqueue verifier `PV-<job>` (jumps the queue, verifier
-        model/effort, Launch (plan review) prompt). Read `jobs/<job>/plan-review.md`: PASS → job `plan_approved`;
-        FAIL → relaunch the planner with the Revise prompt (`--plan --reason revise`), then check and review again; a second FAIL blocks the job.
+     4. **Plan review** (L only, `yes+review`). The plan check folds into it: when the check's only failures are
+        missing or vague sections, write them into plan-check.md as binding amendments for the implementer instead of
+        a planner relaunch, and pass. Then enqueue verifier `PV-<job>` (jumps the queue, verifier model/effort,
+        Launch (plan review) prompt). Read `jobs/<job>/plan-review.md`: PASS → job `plan_approved`; a FAIL whose
+        fixes are amendments the implementer can follow → append them to plan.md under `## Binding amendments` and
+        set `plan_approved`; a FAIL that changes the approach → relaunch the planner with the Revise prompt (`--plan
+        --reason revise`), then check and review again; a second FAIL blocks the job.
         `yes`: a passed check sets `plan_approved` directly.
    - **Launchable job** = all of:
-     1. Every dependency is `done`, and `verify_pass` where its card requires verification.
+     1. Every dependency is `done` (and `verify_pass` where its card requires verification), or it is `verify_pass`
+        and not merged yet, the graph marks the edge pipelined, and the two write sets are disjoint (plan.md / card
+        plus the dependency's actual write set in handoff.md). A pipelined launch adds to the Launch prompt: `Your
+        dependency <dep> is verified at <sha> but not merged: branch off <sha>; when told it merged, rebase onto the
+        default branch, re-run your checks, then continue.` When the dependency merges, resume the dependent with
+        `orchestrator-answer --from orchestrator` ("<dep> merged as <sha>; rebase now"). Its merge request is refused
+        until every dependency is merged. A dependency whose verify is later invalidated (new push, FAIL) holds the
+        dependent: stop it and resume it after the dependency passes again.
      2. Its stage is open: every earlier stage is done and verified, including its integration job.
      3. Not held by a pending decision (step 2).
      4. Parallel-safety test (SKILL.md) passes against every live session. For a plan-first candidate the write set is
@@ -124,7 +165,9 @@
      5. Its gate is cleared, and for a plan-first job its state is `plan_approved`.
    - Fill free slots (live sessions < cap) in queue order with launchable jobs only:
      `$S/orchestrator-launch $R <job> <cwd> <implementer model> <implementer effort> "<Launch prompt>" <compact_at>`
-     with Launch (implementer from plan) for plan-first jobs and Launch (implementer) otherwise. Verifiers use the
+     (an S-tier job uses the `s-tier` model/effort from `## Settings`)
+     with Launch (implementer from plan) for planner jobs (L), Launch (implementer, inline plan) for M, and Launch
+     (implementer) for S. Verifiers use the
      verifier model/effort. If no job is launchable, leave the slot empty. Never relax a condition to keep slots busy.
    - If nothing is live, nothing is launchable, and decisions are pending: notify the user and pause the loop instead
      of ticking on.
@@ -158,6 +201,7 @@
 
 ## Prompts
 - **Launch (implementer):** `Read <R>/IMPLEMENTER.md, then your job card <job> in <R>/PLAN.md. Your job id is <job>, run dir <R>.`
+- **Launch (implementer, inline plan):** `Read <R>/IMPLEMENTER.md (Inline plan), then your job card <job> in <R>/PLAN.md. Your job id is <job>, run dir <R>. Plan first: write <R>/jobs/<job>/plan.md, set plan_ready and end your turn; implement only after the orchestrator's plan check passes.`
 - **Launch (planner):** `Background run, nobody will answer: do not call AskUserQuestion; record unknowns under Open questions. Read <R>/TASK.md and your card <job> in <R>/PLAN.md. Explore read-only, then write the plan with the required sections in <R>/PLAN.md § Job plan sections and call ExitPlanMode. Your job id is P-<job>, run dir <R>.`
 - **Revise (planner relaunch):** the Launch (planner) prompt plus `A previous plan was rejected: revise per <R>/jobs/<job>/plan-check.md (and plan-review.md if present); the previous plan is <R>/jobs/<job>/plan.md.`
 - **Launch (plan review):** `Read <R>/VERIFIER.md, section Plan review. Review the plan <R>/jobs/<job>/plan.md for job <job> per its card in <R>/PLAN.md. Your job id is PV-<job>, run dir <R>.`
