@@ -148,7 +148,14 @@ actionable item it finds, so a batch of events needs one tick, not one per line.
         --reason revise`), then check and review again; a second FAIL blocks the job.
         `yes`: a passed check sets `plan_approved` directly.
    - **Launchable job** = all of:
-     1. Every dependency is `done`, and `verify_pass` where its card requires verification.
+     1. Every dependency is `done` (and `verify_pass` where its card requires verification), or it is `verify_pass`
+        and not merged yet, the graph marks the edge pipelined, and the two write sets are disjoint (plan.md / card
+        plus the dependency's actual write set in handoff.md). A pipelined launch adds to the Launch prompt: `Your
+        dependency <dep> is verified at <sha> but not merged: branch off <sha>; when told it merged, rebase onto the
+        default branch, re-run your checks, then continue.` When the dependency merges, resume the dependent with
+        `orchestrator-answer --from orchestrator` ("<dep> merged as <sha>; rebase now"). Its merge request is refused
+        until every dependency is merged. A dependency whose verify is later invalidated (new push, FAIL) holds the
+        dependent: stop it and resume it after the dependency passes again.
      2. Its stage is open: every earlier stage is done and verified, including its integration job.
      3. Not held by a pending decision (step 2).
      4. Parallel-safety test (SKILL.md) passes against every live session. For a plan-first candidate the write set is
@@ -158,6 +165,7 @@ actionable item it finds, so a batch of events needs one tick, not one per line.
      5. Its gate is cleared, and for a plan-first job its state is `plan_approved`.
    - Fill free slots (live sessions < cap) in queue order with launchable jobs only:
      `$S/orchestrator-launch $R <job> <cwd> <implementer model> <implementer effort> "<Launch prompt>" <compact_at>`
+     (an S-tier job uses the `s-tier` model/effort from `## Settings`)
      with Launch (implementer from plan) for planner jobs (L), Launch (implementer, inline plan) for M, and Launch
      (implementer) for S. Verifiers use the
      verifier model/effort. If no job is launchable, leave the slot empty. Never relax a condition to keep slots busy.

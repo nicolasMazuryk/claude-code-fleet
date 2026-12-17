@@ -2,7 +2,7 @@
 name: orchestrate
 disable-model-invocation: true
 description: Run a big task or an existing Claude Code plan end-to-end with the orchestrator → (planner →) implementers pattern, the way a principal engineer would. One orchestrator Claude Code session (opus, effort medium by default) builds a dependency graph, executes the work in correct dependency order, and runs in parallel only the jobs that pass a strict parallel-safety test (up to 8 background sessions; each may use its own sub-agents), sequential wherever that yields a better result. Each job carries a tier that sizes its ceremony: S (≤3 files, clear fix) is implemented and self-reviewed in one session and checked by CI plus a scripted write-set check; M plans inline in the implementer session and gets one verifier; L (risky: release, rollback, data, foundations) is planned by a plan-mode planner session, plan-reviewed, implemented by a fresh implementer and verified. Model and effort are configurable per role (orchestrator, planner, implementer, verifier). Quality over speed. Owner actions are found by a preflight and batched into one ask before launch. It reacts to every worker state change within seconds through an event watcher (with a 15-minute heartbeat), owns all CI waiting, relaunches planner/implementer/verifier sessions fresh from handoff notes at 240k context tokens (auto-compaction at 300k is only a safety net), auto-compacts the orchestrator itself at 200k with run context re-injected, pauses the session that needs human input and holds everything that depends on it, runs independent verifier sessions, integrates incrementally, and drives the task to verified completion. Use when the user says "orchestrate", "/orchestrate <task|plan.md>", "run this plan with parallel agents/sessions", "orchestrator-implementer", or hands over a large multi-part task to execute autonomously. Not for small single-session tasks.
-argument-hint: "<task text | path/to/plan.md> [--go] [--max N] [--run-dir DIR] [--orchestrator M/E] [--planner M/E] [--implementer M/E] [--verifier M/E]   |   run <run-dir>"
+argument-hint: "<task text | path/to/plan.md> [--go] [--max N] [--run-dir DIR] [--orchestrator M/E] [--planner M/E] [--implementer M/E] [--verifier M/E] [--s-tier M/E]   |   run <run-dir>"
 ---
 
 # Orchestrate: orchestrator → (planner →) implementer sessions
@@ -44,7 +44,8 @@ Defaults (the user may override any in the request):
 | Planner model/effort | sonnet / high | `--planner sonnet/high` |
 | Implementer model/effort | sonnet / medium | `--implementer sonnet/medium` |
 | Verifier model/effort (code verify + plan review) | sonnet / medium | `--verifier sonnet/medium` |
-| Max live planner+implementer+verifier sessions | 8 (a ceiling, not a target) | `--max N` |
+| S-tier implementer model/effort | sonnet / medium, also when the run raises the implementer role (S jobs are ≤3-file clear fixes) | `--s-tier opus/medium` |
+| Max live planner+implementer+verifier sessions | 8 (a ceiling, not a target); a run that lowers it for a shared resource (one repo's CI, a lockfile) keeps at least 4 when its write sets are disjoint | `--max N` |
 | Tick trigger | each `orchestrator-watch` event (Monitor), plus a 15-min heartbeat cron | |
 | Worker planned handoff (planner/implementer/verifier) | 240k context tokens → fresh relaunch | |
 | Worker auto-compact (safety net) | 300k (`--autocompact 300k`) | |
@@ -161,6 +162,13 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
      other thing the owner must apply or approve gets that owner action scheduled in the plan's Preflight (step 3), not
      discovered when the job pushes.
    - **Settings:** resolve each role's model/effort from the defaults and the user's overrides into `## Settings`.
+     Opus stays on the orchestrator, planners and L-tier work when the user asks for it; S-tier implementers run on the
+     `s-tier` setting (sonnet/medium unless `--s-tier` says otherwise). State the S-tier choice in the approval
+     summary so the user can override it in one word.
+   - **Pipelining across the merge gate.** A job whose dependency has `verify_pass` but is not merged yet may start
+     on a branch off that dependency's verified head when their write sets are disjoint (the dependent reads, never
+     writes, what the dependency changed). It rebases onto the default branch once the dependency merges, and merges
+     only after it. Record such edges as `A ⇢ B (pipelined: disjoint writes)` in the graph.
 3. **Preflight (before any launch).** Run every precondition the run will hit, for real, now: the repo's environment
    doctor in the profile workers use, settings drift, token scopes for every remote call the jobs make (push, PR, commit
    status, CI read, merge), git `hooksPath`, `pnpm install --frozen-lockfile` (or the repo's equivalent) in a fresh

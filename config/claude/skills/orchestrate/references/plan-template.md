@@ -11,7 +11,7 @@ e.g. "pushing to default branch authorized by source §0").
 
 ## Settings
 slug: <slug> · run dir: <dir> · max sessions: 8 · ticks: watcher events + 15m heartbeat · handoff at: 240k (workers) · compact at: workers 300k, orchestrator 200k · permission mode: auto (planners: plan)
-orchestrator: opus/medium · planner: sonnet/high · implementer: sonnet/medium · verifier: sonnet/medium
+orchestrator: opus/medium · planner: sonnet/high · implementer: sonnet/medium · verifier: sonnet/medium · s-tier: sonnet/medium
 
 ## Preflight
 Run before approval (SKILL.md Plan mode step 3); one line per check, command → result:
@@ -26,6 +26,7 @@ looks like. Empty → "none".
 ## Dependency graph
 Edges (`A → B` = B needs A done and verified), one per line, with the kind (data / interface / build / knowledge):
 - J00 → J01 (interface: J01 consumes the API types J00 defines)
+- J01 ⇢ J03 (pipelined: J03 reads J01's output, disjoint writes; J03 starts once J01 has verify_pass)
 - …
 Critical path: J00 → J01 → J04 → JNN → JZZ.
 
