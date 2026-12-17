@@ -10,8 +10,18 @@ Why, what the outcome is, source plan/task (path or TASK.md), binding rules (use
 e.g. "pushing to default branch authorized by source §0").
 
 ## Settings
-slug: <slug> · run dir: <dir> · max sessions: 8 · tick: 3m · handoff at: 240k (workers) · compact at: workers 300k, orchestrator 200k · permission mode: auto (planners: plan)
+slug: <slug> · run dir: <dir> · max sessions: 8 · ticks: watcher events + 15m heartbeat · handoff at: 240k (workers) · compact at: workers 300k, orchestrator 200k · permission mode: auto (planners: plan)
 orchestrator: opus/medium · planner: sonnet/high · implementer: sonnet/medium · verifier: sonnet/medium
+
+## Preflight
+Run before approval (SKILL.md Plan mode step 3); one line per check, command → result:
+- `<doctor command, worker profile>` → ok | FAIL <reason>
+- token scopes for push / PR / commit status / CI read / merge → ok | missing <scope>
+- `git config core.hooksPath` → <value>; `<install command>` in a fresh worktree → ok
+- trusted workspaces for every job cwd → ok
+Owner actions (one numbered ask, before launch): every failed check only the owner can fix, plus every action a job
+schedules (setup template applied, guard session opened, scope granted), each with exact commands and what success
+looks like. Empty → "none".
 
 ## Dependency graph
 Edges (`A → B` = B needs A done and verified), one per line, with the kind (data / interface / build / knowledge):
@@ -20,14 +30,15 @@ Edges (`A → B` = B needs A done and verified), one per line, with the kind (da
 Critical path: J00 → J01 → J04 → JNN → JZZ.
 
 ## Jobs
-| Job | Scope (source refs) | cwd / isolation | Writes (owned) | Depends on | Parallel with / why safe | Gate | Acceptance checks | Verify | Plan first | Fan-out hint |
-|---|---|---|---|---|---|---|---|---|---|---|
-| J00 <name> | … | <dir>, worktree `orchestrator/<slug>/J00` | … | – | – (foundation, runs alone) | – | … | V | yes+review | … |
-| J01 <name> | … | … | … | J00 | J02: disjoint dirs, no shared ports/DB, both consume frozen J00 contract | – | … | – | yes | … |
+| Job | Tier | Scope (source refs) | cwd / isolation | Writes (owned) | Depends on | Parallel with / why safe | Gate | Acceptance checks | Verify | Plan first | Fan-out hint |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| J00 <name> | L | … | <dir>, worktree `orchestrator/<slug>/J00` | … | – | – (foundation, runs alone) | – | … | V | yes+review | … |
+| J01 <name> | M | … | … | … | J00 | J02: disjoint dirs, no shared ports/DB, both consume frozen J00 contract | – | … | V | inline | … |
+| J02 <name> | S | … | … | `src/x/**` | J00 | J01: … | – | … | CI + writeset | no | – |
 | … |
-| JI1 integrate-S2 | merge S2 branches in order, full suite | | | S2 jobs | – | – | full suite green | – | no | – |
-| JNN integrate | final merge, full suite | | | all code jobs | – | – | full suite green | – | no | – |
-| JZZ e2e-verify | whole-task acceptance + REPORT inputs | | read-only | everything | – | – | … | – | no | per-area |
+| JI1 integrate-S2 | S | merge S2 branches in order, full suite | | | S2 jobs | – | – | full suite green | – | no | – |
+| JNN integrate | S | final merge, full suite | | | all code jobs | – | – | full suite green | – | no | – |
+| JZZ e2e-verify | – | whole-task acceptance + REPORT inputs | | read-only | everything | – | – | … | – | no | per-area |
 
 Queue order when a slot frees: verifiers first, then launchable jobs in critical-path order.
 
@@ -47,7 +58,7 @@ prompt holds that job's dependents.
 Per-job verifiers (what they check, before which risky step or which dependents); final e2e criteria.
 
 ## Job plan sections
-Every `jobs/<job>/plan.md` written by a planner contains these sections; the orchestrator's plan check enforces them.
+Every `jobs/<job>/plan.md` (planner or inline) contains these sections; the orchestrator's plan check enforces them.
 Target length 2–5k tokens.
 1. Goal and acceptance checks.
 2. Approach and why.
@@ -67,19 +78,27 @@ Target length 2–5k tokens.
 - **Depends on** lists every dependency edge; a job never starts before its dependencies are done and verified.
 - **Acceptance checks** are commands or observable facts, not adjectives ("`pnpm test --filter api` passes",
   "`gitleaks detect` clean", "README renders on GitHub").
-- **Verify = V** for any job whose result becomes public/outward-facing or is hard to undo, and for foundation jobs
-  others build on; the verifier runs *before* that step or before dependents start (the implementer stops at
-  `ready_for_verify`).
+- **Tier** sizes the ceremony; pick the smallest tier that is safe:
+  - `S`: ≤3 files, a clear fix, nothing others build on, nothing hard to undo. Plan first `no`; Verify `CI +
+    writeset` (CI green on the exact head and `orchestrator-writeset` against the card's write globs, run by the
+    orchestrator). The implementer self-reviews with `/code-review`. No planner, no verifier session.
+  - `M`: other non-trivial work. Plan first `inline` (the implementer writes plan.md, the orchestrator checks it, the
+    same session implements); Verify = V (one verifier).
+  - `L`: risky (release, rollback, deploy, data, migrations, auth, guard/gate code) or a foundation others build on.
+    Plan first `yes+review`; Verify = V.
+- **Verify = V** for every M and L job; the verifier runs *before* the job's risky step or merge, and before dependents
+  start (the implementer stops at `ready_for_verify`). Its PASS is final for that head: non-blocking findings go to
+  REPORT.md.
 - **Size:** ~30–60 min of agent work and under ~180k tokens of new context (files read, tool output, edits, test
   logs), which leaves ~60k of headroom below the 240k handoff. A job that will need more than one handoff is split
   into a dependency chain at a natural boundary, or marked "fan out sub-agents" when the bulk is parallel reading.
 - A job that only reads (drafts, research) still owns its output paths.
 - Cards never say 'main checkout' for repo writes. Each job writes in a worktree on orchestrator/<slug>/<job>, and the
   orchestrator fast-forwards it into the default branch after verification.
-- **Plan first** decides whether a plan-mode planner session writes `jobs/<job>/plan.md` before a fresh implementer
-  starts. Planning costs about 5–10 minutes per job.
-  - `no`: small or mechanical jobs (about 5 minutes or less, a few files, or a card that is already step by step),
-    integration jobs and e2e-verify jobs. No planner runs.
-  - `yes`: every other non-trivial job.
-  - `yes+review`: jobs others depend on, and jobs with Verify = V. A plan-review verifier checks the plan before the
-    implementer starts.
+- **Plan first** follows the tier. Planning in a separate planner session costs 5–10 minutes and throws away its
+  exploration context, so only L jobs use it.
+  - `no` (S, integration, e2e-verify): no plan.
+  - `inline` (M): the implementer writes `jobs/<job>/plan.md` first in its own session (IMPLEMENTER.md Inline plan).
+  - `yes+review` (L): a plan-mode planner writes plan.md, the orchestrator's plan check and a plan-review verifier
+    check it (missing detail becomes binding amendments, not a relaunch), then a fresh implementer implements it.
+  - `yes` (L without plan review): only when the card says why the review adds nothing.

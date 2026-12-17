@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# orchestrator-answer <run-dir> <job> "<text>"|- — relay the user's answer verbatim and restart the job's session.
+# orchestrator-answer [--from orchestrator] <run-dir> <job> "<text>"|- — relay the user's answer verbatim and restart
+# the job's session. --from orchestrator relays the orchestrator's own instruction instead (a verify FAIL fix round, a
+# plan-check PASS for an inline-plan job): same warm-session resume, header "(orchestrator)".
 # 1. Appends the text (verbatim; "-" reads stdin) under a UTC timestamp header to jobs/<job>/answer.md.
 # 2. Restarts the job's current session (status.json session_id/cwd):
 #    - working/busy (alive, not waiting): never resumed (a resume of a running session forks a duplicate copy);
@@ -9,7 +11,11 @@
 # 3. Sets the job `running "answer relayed"` and prints the loop re-arm reminder (cron cannot be created from bash).
 # Exit: 0 resumed, 10 send-message needed, 2 usage, 3 no session recorded, 1 other error. bash 3.2 compatible.
 set -euo pipefail
-usage() { echo 'usage: orchestrator-answer <run-dir> <job> "<text>"|-' >&2; exit 2; }
+usage() { echo 'usage: orchestrator-answer [--from user|orchestrator] <run-dir> <job> "<text>"|-' >&2; exit 2; }
+from=user
+if [ "${1:-}" = --from ]; then
+  case ${2:-} in user|orchestrator) from=$2 ;; *) usage ;; esac; shift 2
+fi
 [ $# -eq 3 ] || usage
 run=$(cd "$1" && pwd) job=$2 text=$3
 [ "$text" = - ] && text=$(cat)
@@ -19,7 +25,8 @@ d="$run/jobs/$job"; f="$d/status.json"
 [ -s "$f" ] || { echo "orchestrator-answer: no $f" >&2; exit 3; }
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 sep=''; [ -s "$d/answer.md" ] && sep=$'\n'
-printf '%s## Answer %s (user, verbatim)\n\n%s\n' "$sep" "$now" "$text" >>"$d/answer.md"
+hdr='user, verbatim'; [ "$from" = orchestrator ] && hdr=orchestrator
+printf '%s## Answer %s (%s)\n\n%s\n' "$sep" "$now" "$hdr" "$text" >>"$d/answer.md"
 echo "answer.md: appended ($d/answer.md)"
 
 sid=$(jq -r '.session_id // empty' "$f"); short=$(jq -r '.short_id // empty' "$f")
@@ -44,4 +51,4 @@ fi
 ( cd "$cwd" && claude --resume "$sid" --bg "$msg" )
 "$S/orchestrator-set-status" "$run" "$job" running "answer relayed; session resumed" >/dev/null
 echo "resumed $short in $cwd"
-echo "next: re-arm the loop if it is stopped (CronList; CronCreate */3 \"Run one orchestrator tick for $run per the orchestrate skill references/tick.md\")"
+echo "next: re-arm the loop if it is stopped (SKILL.md Run mode step 2: the orchestrator-watch Monitor and the 15m heartbeat)"

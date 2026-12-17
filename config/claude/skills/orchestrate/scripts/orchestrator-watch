@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# orchestrator-watch <run-dir> [--interval S] [--once] — the orchestrator's event stream, run under the Monitor tool
+# (each stdout line wakes the orchestrator for a tick). Emits one line per actionable change:
+#   event <UTC> <job> <state> <step>    a new line in <run-dir>/events.log (written by orchestrator-set-status)
+#   session <job> <name> <live> [waiting_for=…]
+#                                       a job's recorded session changed to waiting (a permission prompt, a planner's
+#                                       ExitPlanMode), idle, done or stopped; or became absent while the job is
+#                                       running/planning (it died). Changes into working/busy are not emitted.
+#   ci <job> <pr> pass|fail             CI on the PR recorded in status.json (fields pr + pr_repo, set by the
+#                                       orchestrator) finished; polled every 6th interval while the job is not done
+# Offsets and last-seen states persist in <run-dir>/.watch-state.json, so a re-armed watcher (Monitor expiry, restart)
+# reports what happened in between and never repeats a line. --once does one pass and exits (tests, manual check).
+# Default interval 10 s. A failed `claude agents` / `gh` call skips that part of the pass. bash 3.2 compatible.
+set -euo pipefail
+usage() { echo "usage: orchestrator-watch <run-dir> [--interval S] [--once]" >&2; exit 2; }
+[ $# -ge 1 ] || usage
+run=$(cd "$1" && pwd); shift
+interval=10 once=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --interval) [ $# -ge 2 ] || usage; interval=$2; shift 2 ;;
+    --once) once=1; shift ;;
+    *) usage ;;
+  esac
+done
+sf="$run/.watch-state.json" ev="$run/events.log"
+[ -s "$sf" ] || echo '{"offset":0,"live":{},"ci":{},"pass":0}' >"$sf"
+
+pass() {
+  local st off size cur agents jobs live_now ci_now pass_n
+  st=$(cat "$sf"); off=$(jq -r '.offset // 0' <<<"$st"); pass_n=$(jq -r '.pass // 0' <<<"$st")
+  # 1. events.log lines appended since the last pass (a truncated/rotated log restarts at 0)
+  if [ -f "$ev" ]; then
+    size=$(wc -c <"$ev" | tr -d ' ')
+    [ "$size" -lt "$off" ] && off=0
+    if [ "$size" -gt "$off" ]; then tail -c +"$((off + 1))" "$ev" | head -c "$((size - off))" | sed 's/^/event /'; off=$size; fi
+  fi
+  jobs=$(for s in "$run"/jobs/*/status.json; do if [ -s "$s" ]; then jq -c '{job: (.job // ""), sid: (.session_id // ""),
+    name: (.session_name // ""), state: (.state // ""), pr: (.pr // ""), repo: (.pr_repo // "")}' "$s"; fi; done | jq -s -c .)
+  # 2. session transitions
+  live_now=$(jq -c '.live // {}' <<<"$st")
+  if agents=$(claude agents --json 2>/dev/null) && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$agents"; then
+    cur=$(jq -c --argjson a "$agents" '[.[] | select(.sid != "") | . as $j
+        | ([$a[] | select(.sessionId == $j.sid)] | last) as $r
+        | {key: .job, value: {name, jstate: .state, waiting: (if $r == null then "" else ($r.waitingFor // "") end),
+            live: (if $r == null then "absent" elif ($r.waitingFor // "") != "" then "waiting" else ($r.state // "?") end)}}]
+        | from_entries' <<<"$jobs")
+    jq -r --argjson p "$live_now" 'to_entries[] | select(.value.live != ($p[.key].live // ""))
+        | select(.value.live | IN("working", "busy") | not)
+        | select(.value.live != "absent" or (.value.jstate | IN("running", "planning")))
+        | "session \(.key) \(.value.name) \(.value.live)" + (if .value.waiting != "" then " waiting_for=\(.value.waiting)" else "" end)' <<<"$cur"
+    live_now=$(jq -c 'map_values({live})' <<<"$cur")
+  fi
+  # 3. CI on recorded PRs, every 6th pass
+  ci_now=$(jq -c '.ci // {}' <<<"$st")
+  if [ $((pass_n % 6)) -eq 0 ] && command -v gh >/dev/null; then
+    while IFS=$'\t' read -r job pr repo; do
+      [ -n "$job" ] || continue
+      out=$(gh pr checks "$pr" -R "$repo" --json bucket 2>/dev/null) || continue
+      res=$(jq -r 'if length == 0 then "pending" elif any(.bucket == "fail" or .bucket == "cancel") then "fail"
+                   elif all(.bucket == "pass" or .bucket == "skipping") then "pass" else "pending" end' <<<"$out")
+      prev=$(jq -r --arg k "$job#$pr" '.[$k] // ""' <<<"$ci_now")
+      if [ "$res" != pending ] && [ "$res" != "$prev" ]; then echo "ci $job $pr $res"; fi
+      ci_now=$(jq -c --arg k "$job#$pr" --arg v "$res" '.[$k] = $v' <<<"$ci_now")
+    done < <(jq -r '.[] | select(.pr != "" and .repo != "" and .state != "done") | [.job, .pr, .repo] | @tsv' <<<"$jobs")
+  fi
+  jq -n -c --argjson o "$off" --argjson l "$live_now" --argjson c "$ci_now" --argjson n "$((pass_n + 1))" \
+    '{offset: $o, live: $l, ci: $c, pass: $n}' >"$sf.tmp" && mv "$sf.tmp" "$sf"
+}
+
+while :; do
+  pass
+  [ "$once" = 1 ] && break
+  sleep "$interval"
+done

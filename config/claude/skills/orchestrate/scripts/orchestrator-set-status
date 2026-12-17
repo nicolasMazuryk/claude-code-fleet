@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # orchestrator-set-status <run-dir> <job> <state> "<step>" ["<needs_input>"] [--field key=value]... — write
 # jobs/<job>/status.json, keep other fields. --field sets an extra string field (e.g. merged_sha=<sha>).
+# A state the orchestrator acts on (plan_ready blocked ready_for_verify verify_pass verify_fail done failed) is also
+# appended to <run-dir>/events.log as "<UTC> <job> <state> <step>"; orchestrator-watch streams those lines to the
+# orchestrator (event-driven ticks). --no-notify skips the event (the orchestrator's own bookkeeping writes).
 # states: queued planning plan_ready plan_approved running blocked ready_for_verify verify_pass verify_fail done failed
 set -euo pipefail
-usage() { echo "usage: orchestrator-set-status <run-dir> <job> <state> <step> [needs_input] [--field key=value]..." >&2; exit 2; }
-pos=() extra='' n=0 jqargs=()
+usage() { echo "usage: orchestrator-set-status <run-dir> <job> <state> <step> [needs_input] [--field key=value]... [--no-notify]" >&2; exit 2; }
+pos=() extra='' n=0 jqargs=() notify=1
 while [ $# -gt 0 ]; do
-  if [ "$1" = --field ]; then
+  if [ "$1" = --no-notify ]; then notify=0; shift
+  elif [ "$1" = --field ]; then
     [ $# -ge 2 ] && [[ $2 == ?*=* ]] || usage
     k=${2%%=*}; [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || usage
     jqargs+=(--arg "k$n" "$k" --arg "v$n" "${2#*=}"); extra="$extra | .[\$k$n]=\$v$n"; n=$((n + 1)); shift 2
@@ -18,7 +22,13 @@ case $state in queued|planning|plan_ready|plan_approved|running|blocked|ready_fo
   *) echo "orchestrator-set-status: bad state '$state'" >&2; exit 2 ;; esac
 d="$run/jobs/$job"; f="$d/status.json"; mkdir -p "$d"
 [ -s "$f" ] || echo "{\"job\":\"$job\"}" >"$f"
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 tmp=$(mktemp "$d/.status.XXXXXX")
-jq --arg s "$state" --arg st "$step" --arg n "$need" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ${jqargs[@]+"${jqargs[@]}"} \
+jq --arg s "$state" --arg st "$step" --arg n "$need" --arg t "$now" ${jqargs[@]+"${jqargs[@]}"} \
   ".state=\$s | .step=\$st | .needs_input=(if \$n == \"\" then null else \$n end) | .updated_at=\$t$extra" "$f" >"$tmp"
 mv "$tmp" "$f"
+case $state in plan_ready|blocked|ready_for_verify|verify_pass|verify_fail|done|failed)
+  # one line per event; a single short append is atomic, so concurrent workers never interleave
+  [ "$notify" = 1 ] && printf '%s %s %s %s\n' "$now" "$job" "$state" "${step//$'\n'/ }" >>"$run/events.log" ;;
+esac
+exit 0

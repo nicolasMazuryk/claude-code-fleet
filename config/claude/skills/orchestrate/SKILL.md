@@ -1,7 +1,7 @@
 ---
 name: orchestrate
 disable-model-invocation: true
-description: Run a big task or an existing Claude Code plan end-to-end with the orchestrator → (planner →) implementers pattern, the way a principal engineer would. One orchestrator Claude Code session (opus, effort medium by default) builds a dependency graph, executes the work in correct dependency order, and runs in parallel only the jobs that pass a strict parallel-safety test (up to 8 background sessions; each may use its own sub-agents), sequential wherever that yields a better result. Non-trivial jobs are first planned by a plan-mode planner session (sonnet, effort high), checked (and optionally reviewed) against their exact write set, then implemented by a fresh implementer session (sonnet, effort medium) from the approved plan. Model and effort are configurable per role (orchestrator, planner, implementer, verifier). Quality over speed. It monitors sessions every 3 minutes, relaunches planner/implementer/verifier sessions fresh from handoff notes at 240k context tokens (auto-compaction at 300k is only a safety net), auto-compacts the orchestrator itself at 200k with run context re-injected, pauses the session that needs human input and holds everything that depends on it, runs independent verifier sessions, integrates incrementally, and drives the task to verified completion. Use when the user says "orchestrate", "/orchestrate <task|plan.md>", "run this plan with parallel agents/sessions", "orchestrator-implementer", or hands over a large multi-part task to execute autonomously. Not for small single-session tasks.
+description: Run a big task or an existing Claude Code plan end-to-end with the orchestrator → (planner →) implementers pattern, the way a principal engineer would. One orchestrator Claude Code session (opus, effort medium by default) builds a dependency graph, executes the work in correct dependency order, and runs in parallel only the jobs that pass a strict parallel-safety test (up to 8 background sessions; each may use its own sub-agents), sequential wherever that yields a better result. Each job carries a tier that sizes its ceremony: S (≤3 files, clear fix) is implemented and self-reviewed in one session and checked by CI plus a scripted write-set check; M plans inline in the implementer session and gets one verifier; L (risky: release, rollback, data, foundations) is planned by a plan-mode planner session, plan-reviewed, implemented by a fresh implementer and verified. Model and effort are configurable per role (orchestrator, planner, implementer, verifier). Quality over speed. Owner actions are found by a preflight and batched into one ask before launch. It reacts to every worker state change within seconds through an event watcher (with a 15-minute heartbeat), owns all CI waiting, relaunches planner/implementer/verifier sessions fresh from handoff notes at 240k context tokens (auto-compaction at 300k is only a safety net), auto-compacts the orchestrator itself at 200k with run context re-injected, pauses the session that needs human input and holds everything that depends on it, runs independent verifier sessions, integrates incrementally, and drives the task to verified completion. Use when the user says "orchestrate", "/orchestrate <task|plan.md>", "run this plan with parallel agents/sessions", "orchestrator-implementer", or hands over a large multi-part task to execute autonomously. Not for small single-session tasks.
 argument-hint: "<task text | path/to/plan.md> [--go] [--max N] [--run-dir DIR] [--orchestrator M/E] [--planner M/E] [--implementer M/E] [--verifier M/E]   |   run <run-dir>"
 ---
 
@@ -11,11 +11,25 @@ Topology (fixed): **orchestrator session → (planner session →) implementer s
 implementer**. Planners, implementers and verifiers are separate `claude --bg` sessions, never sub-agents of the
 orchestrator. The orchestrator never implements; no session it launches launches other `claude` sessions.
 
-A plan-first job runs in four steps: (1) a **planner** session explores read-only in real plan mode and ends by calling
+**Job tiers** (card column `Tier`; rules in `references/plan-template.md`) size the ceremony to the job:
+
+| Tier | Jobs | Plan | Review and verification |
+|---|---|---|---|
+| S | ≤3 files, clear fix | none | implementer self-reviews with `/code-review` before its PR; the orchestrator checks CI green on the head plus `orchestrator-writeset` against the card; no verifier session |
+| M | ordinary non-trivial work | inline: the implementer writes `jobs/<job>/plan.md` in its own session, the orchestrator checks it, the same session implements (exploration context is reused) | self-review, then one verifier `V-<job>` |
+| L | risky (release, rollback, data, migrations), foundations others build on | planner session in plan mode, plan check folded with the plan review `PV-<job>`, fresh implementer | self-review, then verifier `V-<job>` |
+
+An L job runs in four steps: (1) a **planner** session explores read-only in real plan mode and ends by calling
 ExitPlanMode; (2) the orchestrator takes the plan from the transcript (`orchestrator-plan`) and stops the planner, which
 rejects the plan; (3) the orchestrator checks the plan's scope and runs the parallel-safety test on the plan's exact
-write set, and a plan-review verifier reviews it when the card asks; (4) a **fresh implementer** session implements
-`jobs/<job>/plan.md`. The fresh launch keeps exploration noise out of the implementer's context.
+write set, and a plan-review verifier reviews it; (4) a **fresh implementer** session implements `jobs/<job>/plan.md`.
+The fresh launch keeps exploration noise out of the implementer's context.
+
+**Review left, verify once.** Every implementer runs `/code-review` on its own diff and fixes what it finds before it
+asks for verification. A verifier FAILs only on blocking findings; non-blocking findings go to REPORT.md open items and
+never back to the implementer. A fix round resumes the same implementer session (warm context) with `orchestrator-answer
+--from orchestrator`, never a fresh relaunch. Workers never poll CI: they push, set their state and end their turn; the
+orchestrator owns every CI wait.
 
 **Principle: quality > speed.** Execute the task the way a principal engineer would: correct dependency order,
 foundations before consumers, verified at every boundary. Parallelize only what is provably safe to parallelize; that
@@ -31,7 +45,7 @@ Defaults (the user may override any in the request):
 | Implementer model/effort | sonnet / medium | `--implementer sonnet/medium` |
 | Verifier model/effort (code verify + plan review) | sonnet / medium | `--verifier sonnet/medium` |
 | Max live planner+implementer+verifier sessions | 8 (a ceiling, not a target) | `--max N` |
-| Monitor tick | every 3 min | |
+| Tick trigger | each `orchestrator-watch` event (Monitor), plus a 15-min heartbeat cron | |
 | Worker planned handoff (planner/implementer/verifier) | 240k context tokens → fresh relaunch | |
 | Worker auto-compact (safety net) | 300k (`--autocompact 300k`) | |
 | Orchestrator auto-compact | 200k (`--autocompact 200k`); all state is in files | |
@@ -49,8 +63,17 @@ Scripts (in this skill's `scripts/`, call by absolute path `~/.claude/skills/orc
   initial|handoff|revise|reverify|death|answer` (default `initial`) is stored on its `sessions[]` entry.
 - `orchestrator-plan <run-dir> <job>`: read planner `P-<job>`'s transcript. `ready <path>` (ExitPlanMode pending; the
   plan is written to `jobs/<job>/plan.md`), `asking` + the question (AskUserQuestion pending), or `none`.
-- `orchestrator-set-status <run-dir> <job> <state> "<step>" ["<needs_input>"] [--field key=value]...`:
-  implementers/verifiers update their status; the orchestrator records `merged_sha`/`merged_repo` with `--field`.
+- `orchestrator-set-status <run-dir> <job> <state> "<step>" ["<needs_input>"] [--field key=value]... [--no-notify]`:
+  implementers/verifiers update their status; the orchestrator records `merged_sha`/`merged_repo`/`pr`/`pr_repo` with
+  `--field`. A state the orchestrator acts on (`plan_ready blocked ready_for_verify verify_pass verify_fail done
+  failed`) is appended to `<run-dir>/events.log`; the orchestrator's own bookkeeping writes pass `--no-notify`.
+- `orchestrator-watch <run-dir> [--interval S] [--once]`: the orchestrator's event stream, armed with the Monitor tool.
+  One stdout line per actionable change: `event …` (a new events.log line), `session <job> <name> waiting|idle|done|
+  stopped|absent` (a prompt such as a planner's ExitPlanMode, a finished turn, a death while running), `ci <job> <pr>
+  pass|fail` (CI finished on the PR recorded in status.json `pr`/`pr_repo`). State persists in `.watch-state.json`, so
+  a re-armed watcher reports what happened while it was down and never repeats a line.
+- `orchestrator-writeset <repo> <base> <head> <glob>...`: the S-tier write-set check: every path changed on the job
+  branch matches a card glob (`ok <n> files`, exit 0), else one `outside <path>` line per stray path (exit 1).
 - `orchestrator-cleanup <run-dir> <id>|--all [--dry-run]`: stop and `claude rm` the sessions of a `done` status id,
   all `-r<n>` relaunches and the `sessions[]` history in its status.json included. A role id (`P-`/`V-`/`PV-<job>`)
   covers only that role; a base `<job>` covers its whole family. Refuses (exit 3, nothing touched) unless the id is
@@ -67,7 +90,8 @@ Scripts (in this skill's `scripts/`, call by absolute path `~/.claude/skills/orc
   `--record <run-dir> <id> <name> <session_id>` also merges them into `jobs/<id>/context.json`.
 - `orchestrator-recontext <run-dir> <job|P-job|V-job|PV-job|orchestrator>`: the run context re-injected after compaction (it runs as
   a SessionStart `compact` hook). `--settings <run-dir> <job>` prints the `--settings` JSON that installs that hook.
-- `orchestrator-answer <run-dir> <job> "<text>"|-`: append the user's answer verbatim (UTC header) to
+- `orchestrator-answer [--from orchestrator] <run-dir> <job> "<text>"|-`: append the user's answer verbatim (UTC
+  header; `--from orchestrator` for the orchestrator's own fix-round or plan-check instruction) to
   `jobs/<job>/answer.md`, then restart the job's recorded session: stopped/idle → `claude --resume <id> --bg` from the
   job cwd; alive but blocked/waiting → `claude stop`, then resume; working → never resumed (a resume of a running
   session forks a duplicate), prints the SendMessage text and exits 10. Sets the job `running`. Exit 3: no session
@@ -82,8 +106,8 @@ Run dir: `--run-dir`, else the current directory if it holds `PLAN.md` and `jobs
    (pass them via `-` and stdin when they contain quotes or newlines). Exit 10 → SendMessage the printed text to the
    printed session name (exact ListAgents name). Exit 3 → relaunch per `references/tick.md` step 3 (Resume prompt, `--reason answer`).
 2. Remove the job from "Pending decisions" in `ORCHESTRATOR.md`, release its held dependents, Log the answer.
-3. Re-arm the loop if CronList shows no tick task for this run: CronCreate `*/3 * * * *`, recurring, prompt
-   `Run one orchestrator tick for <run-dir> per the orchestrate skill references/tick.md`. Then run one tick now.
+3. Re-arm the loop if it is paused (Run mode step 2: the watcher and, if CronList shows no tick task for this run, the
+   15-minute heartbeat). Then run one tick now.
 
 ---
 
@@ -126,19 +150,32 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
      test pairwise. A stage of one job is normal.
    - **Human gates** for anything irreversible or outward-facing the task doesn't explicitly authorize (push, publish,
      deploy, delete, spend money, message people, visibility changes), plus drafts the user asked to review.
-   - **Plan first** (card column, rules in `references/plan-template.md`): `no` for small or mechanical jobs,
-     integration and e2e-verify jobs; `yes` for other non-trivial jobs; `yes+review` for jobs others depend on and
-     jobs with Verify = V.
-   - **Verification:** every job has concrete acceptance checks. Every job that changes something outward-facing or
-     risky gets an independent **verifier** session before the risky step. Every job others depend on is verified before
-     its dependents start. The plan ends with an **e2e verify** job.
+   - **Tier** (card column, rules in `references/plan-template.md`): `S` for ≤3-file clear fixes (Plan first `no`,
+     no verifier session); `M` for other non-trivial jobs (Plan first `inline`, Verify = V); `L` for risky jobs
+     (release, rollback, data, migrations) and foundations others build on (Plan first `yes+review`, Verify = V).
+     Integration and e2e-verify jobs are `S`-style (Plan first `no`).
+   - **Verification:** every job has concrete acceptance checks. Every M and L job gets an independent **verifier**
+     session before its risky step or merge; an S job is verified by CI on the exact head plus the scripted write-set
+     check. Every job others depend on is verified before its dependents start. The plan ends with an **e2e verify** job.
+   - **Owner actions at plan time.** Any job that changes a setup template, a guard file, a token scope, a hook or any
+     other thing the owner must apply or approve gets that owner action scheduled in the plan's Preflight (step 3), not
+     discovered when the job pushes.
    - **Settings:** resolve each role's model/effort from the defaults and the user's overrides into `## Settings`.
-3. **Write the run dir:** `TASK.md` (verbatim task or a pointer + copy of the plan), `PLAN.md` (the orchestration plan),
+3. **Preflight (before any launch).** Run every precondition the run will hit, for real, now: the repo's environment
+   doctor in the profile workers use, settings drift, token scopes for every remote call the jobs make (push, PR, commit
+   status, CI read, merge), git `hooksPath`, `pnpm install --frozen-lockfile` (or the repo's equivalent) in a fresh
+   worktree, trusted workspaces for every job cwd, disk. Write the results into PLAN.md `## Preflight` (command →
+   result). Every failure only the owner can fix, plus every owner action scheduled by a job (step 2), goes into **one**
+   numbered ask (exact commands, host, directory, what success looks like). Fix what you can yourself first. A run
+   never discovers a human gate after launch that a preflight could have found.
+4. **Write the run dir:** `TASK.md` (verbatim task or a pointer + copy of the plan), `PLAN.md` (the orchestration plan),
    and `IMPLEMENTER.md` + `VERIFIER.md` copied from `references/` with `<RUN_DIR>`/`<SLUG>` filled in and any
    task-specific binding rules appended. If the user asked for the plan to live in a specific file, also write it there.
-4. **Approval.** Show the dependency graph, stages, jobs and gates summary. In plan mode use ExitPlanMode; otherwise ask
-   once with AskUserQuestion. Skip only if the user passed `--go` or said to start without asking.
-5. **Launch the orchestrator** (from the run dir) with the orchestrator model/effort from `## Settings`:
+5. **Approval.** Show the dependency graph, stages, jobs, tiers, gates and the Preflight ask together. In plan mode use
+   ExitPlanMode; otherwise ask once with AskUserQuestion. Skip the approval only if the user passed `--go` or said to
+   start without asking; the Preflight ask is never skipped while it has owner actions, and the launch waits until the
+   owner confirms them and the failed preflight checks pass on a re-run.
+6. **Launch the orchestrator** (from the run dir) with the orchestrator model/effort from `## Settings`:
    ```
    S=~/.claude/skills/orchestrate/scripts
    cd <run-dir> && claude --bg -n <slug>-orchestrator --model <model> --effort <effort> --permission-mode auto \
@@ -163,10 +200,17 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
 1. **Bootstrap (E0).** Read `PLAN.md`, `TASK.md`, `IMPLEMENTER.md`, `VERIFIER.md`. Create `ORCHESTRATOR.md` and
    `jobs/<job>/status.json` (`state: queued`) for every job. `ORCHESTRATOR.md` starts with a **Resume pointer** block
    (current stage; live sessions with ids; pending decisions; last decision + why; next intended action), then Queue,
-   Slots, Gates, Pending decisions, Log. Check preconditions the plan names (auth scopes, tools, disk). If a resumed run:
-   trust `status.json` + `handoff.md` files, reconcile with `orchestrator-status`, never relaunch a job that is live.
-2. **Start the loop:** invoke the `loop` skill with `3m Run one orchestrator tick for <run-dir> per the orchestrate
-   skill references/tick.md`. Then run the first tick immediately.
+   Slots, Gates, Pending decisions, Log. Re-run the PLAN.md `## Preflight` checks (quick ones only: scopes, hooksPath,
+   doctor); a failure here is a Pending decision before any launch. If a resumed run: trust `status.json` +
+   `handoff.md` files, reconcile with `orchestrator-status`, never relaunch a job that is live.
+2. **Start the loop (event-driven):**
+   - **Watcher:** Monitor tool, `command`: `~/.claude/skills/orchestrate/scripts/orchestrator-watch <run-dir>`,
+     `description`: `<slug> worker events`, `timeout_ms`: 1800000. Each line it prints wakes this session for one tick
+     (lines within 200 ms arrive together). When the Monitor expires, re-arm it at once with the same arguments; its
+     state file makes the new watcher report anything that happened in between.
+   - **Heartbeat:** invoke the `loop` skill with `15m Run one orchestrator tick for <run-dir> per the orchestrate skill
+     references/tick.md`. It catches stalls and a dead watcher; it is not the main trigger.
+   Then run the first tick immediately.
 3. **Each tick:** follow `references/tick.md` exactly. Keep tick output to a few lines; all state lives in files, and
    the Resume pointer is current at the end of every tick. Every tick ends its dispatch with the cleanup sweep
    (`orchestrator-cleanup <run-dir> --all`), which removes each finished planner, verifier and merged implementer
@@ -175,7 +219,7 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
    `~/.claude/skills/orchestrate/scripts/orchestrator-cleanup <run-dir> --all` and Log its output; write
    `<run-dir>/REPORT.md` (what was done, where it lives, verification evidence, open items, including every `kept`
    session, skipped job and `oversized` job, and a "Context usage" section with the
-   `~/.claude/skills/orchestrate/scripts/orchestrator-status <run-dir> --context` table); schedule any delayed checks the plan asks for, stop the loop, and end with a
+   `~/.claude/skills/orchestrate/scripts/orchestrator-status <run-dir> --context` table); schedule any delayed checks the plan asks for, stop the loop (the heartbeat cron and the watcher Monitor, TaskStop), and end with a
    `result:` line. If the task proves impossible, write `failed:` with the reason. The orchestrator's own session is
    never cleaned up: it stays as the run's handle.
 
@@ -183,7 +227,10 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
 - Never approve a permission prompt or make a gated decision on the user's behalf. Pause that session.
 - **The orchestrator never approves ExitPlanMode.** Stopping a planner at ExitPlanMode is a rejection, never an
   approval; the plan is taken from the transcript.
-- A `Plan first = yes*` implementer launches only from an approved `jobs/<job>/plan.md` (state `plan_approved`).
+- A `Plan first = yes*` implementer launches only from an approved `jobs/<job>/plan.md` (state `plan_approved`); an
+  `inline` implementer implements only after the orchestrator's plan check passes on its `plan.md`.
+- A verifier PASS is final for its head: non-blocking findings go to REPORT.md open items, never back to the
+  implementer.
 - **Dependency order is absolute.** A job launches only when every job it depends on is `done` and verified, its stage
   is open, and it passes the parallel-safety test against every live session. When in doubt, wait: an empty slot costs
   time, a wrong parallel launch costs correctness.
@@ -196,6 +243,7 @@ Goal: turn the task into an approved orchestration plan, then hand it to a backg
 - Never exceed the session cap. Blocked sessions are stopped (`claude stop`) so they don't hold a slot.
 - Clean up only `done` status ids (`orchestrator-cleanup`); never pass `--discard-unpushed` or `--force-remove-worktree` to
   `claude rm`.
-- Never let anything outward-facing happen before its verifier PASSes.
+- Never let anything outward-facing happen before its verification passes: the verifier PASS (M, L), or CI green on
+  the exact head plus the write-set check (S).
 - Do no implementation yourself; read-only checks are fine.
 - Relay the user's answers verbatim into `answer.md`, then resume the session.

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# orchestrator-writeset <repo> <base> <head> <glob>... — the scripted write-set check for S-tier jobs: every path
+# changed between merge-base(<base>, <head>) and <head> must match one of the card's owned-write globs. Globs are bash
+# patterns where * also matches "/" (so "harness/*" and "harness/**" both cover the whole tree).
+# Prints "ok <n> files" (exit 0) or one "outside <path>" line per stray path (exit 1). Exit 2: usage or git error.
+set -euo pipefail
+[ $# -ge 4 ] || { echo "usage: orchestrator-writeset <repo> <base> <head> <glob>..." >&2; exit 2; }
+repo=$1 base=$2 head=$3; shift 3
+files=$(cd "$repo" && git diff --name-only "$base...$head") || exit 2
+n=0 bad=0
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  n=$((n + 1)) hit=0
+  for g in "$@"; do
+    # shellcheck disable=SC2053 # $g is a glob on purpose
+    if [[ $p == $g ]]; then hit=1; break; fi
+  done
+  [ "$hit" = 1 ] || { echo "outside $p"; bad=1; }
+done <<<"$files"
+[ "$bad" = 0 ] || exit 1
+echo "ok $n files"

@@ -345,3 +345,70 @@ ctx_transcript() {
   [[ ${lines[0]} == JOB*SESSIONS*RELAUNCHES*BY_REASON*PEAK*COMPACTIONS ]]
   [[ $output == *"J7"*"4"*"3"*"death:1 handoff:2"*"250000"*"1"* ]]
 }
+
+# event-driven ticks: orchestrator-set-status → events.log → orchestrator-watch
+@test "orchestrator-set-status: actionable states append to events.log; running and --no-notify do not" {
+  "$S/orchestrator-set-status" "$R" J1 running "step 1"
+  [ ! -e "$R/events.log" ]
+  "$S/orchestrator-set-status" "$R" J1 ready_for_verify "$(printf 'PR 46\nhead abc')"
+  "$S/orchestrator-set-status" "$R" J1 verify_pass x --no-notify
+  "$S/orchestrator-set-status" "$R" V-J1 done PASS
+  [ "$(wc -l < "$R/events.log" | tr -d ' ')" -eq 2 ]
+  grep -qE '^[0-9T:Z-]+ J1 ready_for_verify PR 46 head abc$' "$R/events.log"
+  grep -qE ' V-J1 done PASS$' "$R/events.log"
+  jq -e '.state == "verify_pass"' "$R/jobs/J1/status.json"
+}
+
+@test "orchestrator-watch: new events once, session transitions, deaths only while running, CI results" {
+  cleanup_setup
+  mkdir -p "$R/jobs/J3" "$R/jobs/J4"
+  echo '{"job":"J3","state":"running","session_id":"sid-k1","session_name":"x-J3","pr":"46","pr_repo":"o/r"}' > "$R/jobs/J3/status.json"
+  echo '{"job":"J4","state":"done","session_id":"sid-gone","session_name":"x-J4"}' > "$R/jobs/J4/status.json"
+  row() { jq -n -c --arg i "$1" --arg s "$2" --arg w "$3" '{id: $i, sessionId: ("sid-" + $i), state: $s, waitingFor: (if $w == "" then null else $w end)}'; }
+  row k1 working "" | jq -s . > "$CL/agents.json"
+  printf '#!/usr/bin/env bash\ncat "%s/checks.json"\n' "$CL" > "$BATS_TEST_TMPDIR/bin/gh"; chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  echo '[{"bucket":"pass"},{"bucket":"pending"}]' > "$CL/checks.json"
+  "$S/orchestrator-set-status" "$R" J3 blocked "merge J3 abc"
+  run "$S/orchestrator-watch" "$R" --once
+  [ "$status" -eq 0 ]
+  [[ $output == "event "*" J3 blocked merge J3 abc" ]]          # J3 working: no session line; J4 absent but done: none
+  [ "${#lines[@]}" -eq 1 ]
+  run "$S/orchestrator-watch" "$R" --once                         # nothing new: silent
+  [ -z "$output" ]
+  row k1 idle "permission: ExitPlanMode" | jq -s . > "$CL/agents.json"
+  run "$S/orchestrator-watch" "$R" --once
+  [ "$output" = "session J3 x-J3 waiting waiting_for=permission: ExitPlanMode" ]
+  echo '[]' > "$CL/agents.json"
+  "$S/orchestrator-set-status" "$R" J3 running "fixing"
+  echo '[{"bucket":"pass"},{"bucket":"skipping"}]' > "$CL/checks.json"
+  for _ in 1 2 3; do "$S/orchestrator-watch" "$R" --once > "$BATS_TEST_TMPDIR/o$_"; done   # passes 4-6: no CI poll
+  grep -qx "session J3 x-J3 absent" "$BATS_TEST_TMPDIR/o1"
+  ! grep -q '^ci ' "$BATS_TEST_TMPDIR/o1" "$BATS_TEST_TMPDIR/o2" "$BATS_TEST_TMPDIR/o3"
+  run "$S/orchestrator-watch" "$R" --once                         # pass 7: CI polled
+  [ "$output" = "ci J3 46 pass" ]
+}
+
+@test "orchestrator-writeset: ok inside the globs, one line per stray path outside" {
+  G="$BATS_TEST_TMPDIR/g"; git init -q -b main "$G"
+  ( cd "$G" && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m base && git switch -q -c job \
+    && mkdir -p src/a docs && touch src/a/x.ts docs/y.md README.md && git add . \
+    && git -c user.email=t@t -c user.name=t commit -q -m job )
+  run "$S/orchestrator-writeset" "$G" main job 'src/**' 'docs/*' README.md
+  [ "$status" -eq 0 ]; [ "$output" = "ok 3 files" ]
+  run "$S/orchestrator-writeset" "$G" main job 'src/**'
+  [ "$status" -eq 1 ]
+  [ "$output" = "$(printf 'outside README.md\noutside docs/y.md')" ]
+}
+
+@test "orchestrator-answer: --from orchestrator writes an (orchestrator) header and resumes the session" {
+  cleanup_setup
+  echo '[]' > "$CL/agents.json"
+  echo "{\"job\":\"J1\",\"state\":\"verify_fail\",\"session_id\":\"sid-q\",\"short_id\":\"q1\",\"session_name\":\"x-J1\",\"cwd\":\"$BATS_TEST_TMPDIR\"}" > "$R/jobs/J1/status.json"
+  run "$S/orchestrator-answer" --from orchestrator "$R" J1 "Verify failed; fix per verify-report.md."
+  [ "$status" -eq 0 ]
+  grep -qE '^## Answer .* \(orchestrator\)$' "$R/jobs/J1/answer.md"
+  grep -q -- '--resume sid-q --bg' "$CL/calls"
+  jq -e '.state == "running"' "$R/jobs/J1/status.json"
+  run "$S/orchestrator-answer" --from bogus "$R" J1 x
+  [ "$status" -eq 2 ]
+}
