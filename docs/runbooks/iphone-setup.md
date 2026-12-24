@@ -112,14 +112,14 @@ and unlocked (`mac-control-router` denies GUI work on a locked screen).
 
 1. `[H]` Charger in, lid open, screen unlocked.
 2. `keepawake on` (until you turn it off) or `keepawake on 10` (hours). Fix every line that starts with `!`.
-3. `[H]` Leave without locking the Mac. Anyone near it can use it while the hold is on.
+3. `[H]` Leave without locking the Mac. Anyone near it can use it while `keepawake` is on.
 4. Back at the Mac: `keepawake off`. The normal sleep and lock timers apply again at once.
 
-From the phone, `keepawake status` shows the hold, charger, lid, lock, updates and phone servers (exit 0 = on and no
-`!` line). A push arrives once when the Mac locks, or is on battery while you're away.
+From the phone, `keepawake status` says ON or OFF first, then power, lid, screen, macOS updates and phone access
+(exit 0 = ON and no `!` line). A push arrives once when the Mac locks, or is on battery while you're away.
 
 It changes no system setting: launchd runs `caffeinate -di` and restarts it after a crash. It does not cover a closed
-lid, a manual lock, Wi-Fi loss, Claude usage limits or a restart. A restart ends the hold and stops at the FileVault
+lid, a manual lock, Wi-Fi loss, Claude usage limits or a restart. A restart turns it off and stops at the FileVault
 password, so turn automatic installation off once: `[H]` System Settings → General → Software Update → ⓘ → "Install
 macOS updates" off.
 
