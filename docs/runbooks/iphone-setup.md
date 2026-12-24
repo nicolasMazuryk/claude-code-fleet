@@ -105,7 +105,25 @@ Claude app on cloud (`push.log`: `Stop:- job=unset pushed "done"`, no link). So:
 A per-session deep link is not possible while Claude Code doesn't expose the session id to hooks. `push.log` shows
 `pushed "…" (with Click)` for a session link and `pushed "…" (Click: Code tab)` for the fallback.
 
-## D. Verify ([verify.md](verify.md) row 7)
+## D. Before you leave the Mac: `keepawake`
+
+Agents on the Mac keep running, and can use the browser, apps and the screen, only while the Mac is awake, displayed
+and unlocked (`mac-control-router` denies GUI work on a locked screen).
+
+1. `[H]` Charger in, lid open, screen unlocked.
+2. `keepawake on` (until you turn it off) or `keepawake on 10` (hours). Fix every line that starts with `!`.
+3. `[H]` Leave without locking the Mac. Anyone near it can use it while the hold is on.
+4. Back at the Mac: `keepawake off`. The normal sleep and lock timers apply again at once.
+
+From the phone, `keepawake status` shows the hold, charger, lid, lock, updates and phone servers (exit 0 = on and no
+`!` line). A push arrives once when the Mac locks, or is on battery while you're away.
+
+It changes no system setting: launchd runs `caffeinate -di` and restarts it after a crash. It does not cover a closed
+lid, a manual lock, Wi-Fi loss, Claude usage limits or a restart. A restart ends the hold and stops at the FileVault
+password, so turn automatic installation off once: `[H]` System Settings → General → Software Update → ⓘ → "Install
+macOS updates" off.
+
+## E. Verify ([verify.md](verify.md) row 7)
 
 From the phone, on **both** `cloud` and `mac`:
 - **dispatch**: in Agent View, `@<repo> say hello` → a new row, a worktree under `<repo>/.claude/worktrees/`;
