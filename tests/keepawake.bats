@@ -66,29 +66,39 @@ hold() { "$KA" _hold "$(( $(date +%s) + $1 ))" 3>&-; }
 
 @test "on, status, off" {
   run "$KA" on
-  [ "$status" -eq 0 ] && [ "$output" = "keepawake: on until 'keepawake off'" ] || { echo "$output"; return 1; }
+  [ "$status" -eq 0 ] && [ "$output" = "keepawake is ON until you run 'keepawake off'" ] || { echo "$output"; return 1; }
   plutil -lint "$M/job"
   [ "$(plutil -extract ProgramArguments.2 raw "$M/job")" = _hold ]
   [ "$(plutil -extract ProgramArguments raw "$M/job")" = 3 ]
   [ "$(plutil -extract KeepAlive.SuccessfulExit raw "$M/job")" = false ]
   run "$KA" status
-  [ "$status" -eq 0 ] && [[ "$output" == *"hold      on since"*"until 'keepawake off'"* ]] || { echo "$output"; return 1; }
+  [ "$status" -eq 0 ] && [[ "$output" == "keepawake is ON: "*"until you run 'keepawake off'"* && "$output" != *$'\n!'* ]] || { echo "$output"; return 1; }
   run "$KA" off
-  [ "$status" -eq 0 ] && [[ "$output" == *": off"* ]] || return 1
+  [ "$status" -eq 0 ] && [[ "$output" == "keepawake is OFF: "* ]] || return 1
   [ ! -e "$M/job" ] && [ ! -e "$S/cc-orchestrator.keepawake.plist" ] || return 1
   run "$KA" status
-  [ "$status" -eq 1 ] && [[ "$output" == *"! hold      off"* ]] || return 1
+  [ "$status" -eq 1 ] && [[ "$output" == "keepawake is OFF: the Mac sleeps"* ]] || return 1
   run "$KA" off
-  [ "$status" -eq 0 ] && [ "$output" = "keepawake: already off" ] || return 1
+  [ "$status" -eq 0 ] && [ "$output" = "keepawake is OFF (it was already off)" ] || return 1
 }
 
 @test "on again replaces the hold; hours become an end time" {
   "$KA" on
   run "$KA" on 0.5
-  [ "$status" -eq 0 ] && [[ "$output" == "keepawake: on until "* ]] || { echo "$output"; return 1; }
+  [ "$status" -eq 0 ] && [[ "$output" == "keepawake is ON until "* ]] || { echo "$output"; return 1; }
   [ "$(calls 'launchctl bootout')" -eq 1 ] && [ "$(calls 'launchctl bootstrap')" -eq 2 ] || return 1
   end=$(plutil -extract ProgramArguments.3 raw "$M/job"); left=$((end - $(date +%s)))
   [ "$left" -gt 1780 ] && [ "$left" -le 1800 ] || return 1
+}
+
+@test "status after a timed end or a crash says OFF first, and why" {
+  "$KA" on 1; rm "$M/job"
+  printf 'since=1000\nuntil=2000\n' > "$S/state"
+  run "$KA" status
+  [ "$status" -eq 1 ] && [[ "${lines[0]}" == "keepawake is OFF: the time you set ended "* ]] || { echo "$output"; return 1; }
+  "$KA" on; touch "$M/no-display"
+  run "$KA" status
+  [ "$status" -eq 1 ] && [[ "${lines[0]}" == "keepawake is OFF: it stopped unexpectedly"* ]] || { echo "$output"; return 1; }
 }
 
 @test "bad hours are refused before anything changes" {
@@ -114,7 +124,7 @@ hold() { "$KA" _hold "$(( $(date +%s) + $1 ))" 3>&-; }
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [[ "$output" == *"! on battery"*"! automatic macOS updates"*"! phone servers not running: b "*"! mac-control-router doctor"* ]] || { echo "$output"; return 1; }
   run "$KA" status
-  [ "$status" -eq 1 ] && [[ "$output" == *"! charger"*"! updates"*"! phone     not running: b"* ]] || { echo "$output"; return 1; }
+  [ "$status" -eq 1 ] && [[ "$output" == "keepawake is ON: "*"! Power"*"! macOS updates"*"! Phone access   not running: b"* ]] || { echo "$output"; return 1; }
 }
 
 @test "on fails and leaves no job when the hold is not complete" {

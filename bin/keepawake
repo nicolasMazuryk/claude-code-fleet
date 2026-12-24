@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # keepawake — keep this Mac awake, displayed and unlocked while you're away, so agents keep running (browser, app and
 # computer-use work included) and stay controllable from the iPhone. Mac-only; changes no system setting.
-#   on [hours]   hold until `off`, or for the given hours (0.5 works). Running it again replaces the current hold.
+#   on [hours]   stay awake until `off`, or for the given hours (0.5 works). Running it again starts over.
 #                Refuses if the screen is locked or the lid is closed. Warns about: battery power, automatic macOS
 #                updates, a repos.txt phone server that is not running, a failing `mac-control-router doctor`.
-#   off          end the hold; the normal sleep and lock timers apply again at once.
-#   status       hold, charger, lid, lock, updates, phone servers. Exit 0 only when on and no line starts with "!".
+#   off          stop; the normal sleep and lock timers apply again at once.
+#   status       ON or OFF first, then power, lid, screen, macOS updates, phone access. Exit 0 only when ON with no "!" line.
 # While on, one ntfy push arrives when the Mac locks, or is on battery while you're away; re-armed when that clears.
-# Not covered: closing the lid, locking the Mac yourself, a restart (it stops at the FileVault password and ends the
-# hold), Wi-Fi loss, Claude usage limits.
+# Not covered: closing the lid, locking the Mac yourself, a restart (it stops at the FileVault password and turns
+# it off), Wi-Fi loss, Claude usage limits.
 #
 # How: a launchd job (cc-orchestrator.keepawake) runs `caffeinate -di`. launchd restarts it after a crash. Its plist is
 # in ~/.local/state/keepawake, not ~/Library/LaunchAgents, so it never starts at login. Log: the same folder.
@@ -112,8 +112,8 @@ cmd_on() {
     ok=0
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do held && { ok=1; break; }; sleep 0.5; done
   fi
-  [ $ok = 1 ] || { unload; echo "keepawake: FAILED, the hold did not start: see $S/log" >&2; return 1; }
-  if [ -n "$end" ]; then echo "keepawake: on until $(at "$end")"; else echo "keepawake: on until 'keepawake off'"; fi
+  [ $ok = 1 ] || { unload; echo "keepawake is OFF: it FAILED to start, see $S/log" >&2; return 1; }
+  if [ -n "$end" ]; then echo "keepawake is ON until $(at "$end")"; else echo "keepawake is ON until you run 'keepawake off'"; fi
 
   on_battery && echo "! on battery: plug in the charger"
   u=$(auto_updates)
@@ -129,28 +129,32 @@ cmd_off() {
   local was=0; held && was=1
   unload || return 1
   rm -f "$PLIST" "$S/state" "$S/caffeinate.pid" "$S"/alerted-*
-  if [ $was = 1 ]; then echo "keepawake: off, normal sleep and lock timers apply"; else echo "keepawake: already off"; fi
+  if [ $was = 1 ]; then echo "keepawake is OFF: the Mac sleeps and locks as usual"; else echo "keepawake is OFF (it was already off)"; fi
 }
 
-cmd_status() {
+cmd_status() { # first line: ON or OFF; then what could stop the agents, problems marked "!"
   local bad=0 since until down
-  line() { local m=' '; [ "$1" = ok ] || { m='!'; bad=1; }; printf '%s %-9s %s\n' "$m" "$2" "$3"; }
+  line() { local m=' '; [ "$1" = ok ] || { m='!'; bad=1; }; printf '%s %-14s %s\n' "$m" "$2" "$3"; }
   since=$(state since); until=$(state until)
   if held; then
-    line ok hold "on since $(at "$since"), until $([ -n "$until" ] && at "$until" || echo "'keepawake off'")"
-  elif [ -n "$until" ] && [ "$(date +%s)" -ge "$until" ]; then line bad hold "off (ended $(at "$until"))"
-  elif loaded; then line bad hold "NOT HOLDING, launchd is restarting it: $S/log"
-  else line bad hold "off"; fi
-  if on_battery; then line bad charger "on battery"; else line ok charger "plugged in"; fi
-  if lid_closed; then line bad lid closed; else line ok lid open; fi
-  if locked; then line bad lock locked; else line ok lock unlocked; fi
+    echo "keepawake is ON: the Mac stays awake $([ -n "$until" ] && echo "until $(at "$until")" || echo "until you run 'keepawake off'") (since $(at "$since"))"
+  else
+    bad=1
+    if [ -n "$until" ] && [ "$(date +%s)" -ge "$until" ]; then echo "keepawake is OFF: the time you set ended $(at "$until")"
+    elif loaded; then echo "keepawake is OFF: it stopped unexpectedly and is restarting, see $S/log"
+    else echo "keepawake is OFF: the Mac sleeps and locks as usual"; fi
+  fi
+  echo
+  if on_battery; then line bad Power "on battery, plug in the charger"; else line ok Power "charger plugged in"; fi
+  if lid_closed; then line bad Lid "closed, the Mac sleeps"; else line ok Lid open; fi
+  if locked; then line bad Screen "locked, agents can't use apps"; else line ok Screen unlocked; fi
   case $(auto_updates) in
-    on) line bad updates "install automatically (may restart the Mac)" ;;
-    off) line ok updates "manual" ;;
-    *) line ok updates "unknown" ;;
+    on) line bad "macOS updates" "automatic, may restart the Mac" ;;
+    off) line ok "macOS updates" "manual" ;;
+    *) line ok "macOS updates" "unknown" ;;
   esac
   down=$(servers_down)
-  if [ -n "$down" ]; then line bad phone "not running: $down (rc-servers)"; else line ok phone "all servers running"; fi
+  if [ -n "$down" ]; then line bad "Phone access" "not running: $down (start: rc-servers)"; else line ok "Phone access" "all repos available"; fi
   return $bad
 }
 
