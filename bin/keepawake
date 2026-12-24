@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# keepawake — keep this Mac awake, displayed and unlocked while you're away, so agents keep running (browser, app and
+# computer-use work included) and stay controllable from the iPhone. Mac-only; changes no system setting.
+#   on [hours]   hold until `off`, or for the given hours (0.5 works). Running it again replaces the current hold.
+#                Refuses if the screen is locked or the lid is closed. Warns about: battery power, automatic macOS
+#                updates, a repos.txt phone server that is not running, a failing `mac-control-router doctor`.
+#   off          end the hold; the normal sleep and lock timers apply again at once.
+#   status       hold, charger, lid, lock, updates, phone servers. Exit 0 only when on and no line starts with "!".
+# While on, one ntfy push arrives when the Mac locks, or is on battery while you're away; re-armed when that clears.
+# Not covered: closing the lid, locking the Mac yourself, a restart (it stops at the FileVault password and ends the
+# hold), Wi-Fi loss, Claude usage limits.
+#
+# How: a launchd job (cc-orchestrator.keepawake) runs `caffeinate -di`. launchd restarts it after a crash. Its plist is
+# in ~/.local/state/keepawake, not ~/Library/LaunchAgents, so it never starts at login. Log: the same folder.
+# Test hooks: KEEPAWAKE_{LAUNCHCTL,CAFFEINATE,PMSET,IOREG,DEFAULTS,TMUX,CURL,PRESENT,ROUTER} (commands),
+# KEEPAWAKE_INTERVAL (seconds between checks, 60), NTFY_SERVER.
+set -uo pipefail
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
+case "${1:-}" in -h|--help|help) usage; exit 0 ;; esac
+
+src=$0; [ -L "$src" ] && src=$(readlink "$src")
+SELF="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+# shellcheck source=bin/agent-env
+. "$HOME/.local/bin/agent-env"
+
+LABEL=cc-orchestrator.keepawake
+DOMAIN="gui/$(id -u)"
+S="$HOME/.local/state/keepawake"
+PLIST="$S/$LABEL.plist"
+LAUNCHCTL=${KEEPAWAKE_LAUNCHCTL:-launchctl}
+PMSET=${KEEPAWAKE_PMSET:-pmset}
+
+# --- state of the Mac. Output is captured before grep: `cmd | grep -q` would SIGPIPE cmd (pipefail = no match) ---
+on_battery() { local o; o=$($PMSET -g batt 2>/dev/null); [[ "$o" == *"'Battery Power'"* ]]; }
+locked() { local o; o=$(${KEEPAWAKE_IOREG:-ioreg} -n Root -d1 2>/dev/null); [[ "$o" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
+lid_closed() {
+  local o; o=$(${KEEPAWAKE_IOREG:-ioreg} -r -k AppleClamshellState -d 4 2>/dev/null)
+  [[ "$o" == *'"AppleClamshellState" = Yes'* ]]
+}
+auto_updates() { # on | off | unknown
+  case $(${KEEPAWAKE_DEFAULTS:-defaults} read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null) in
+    1) echo on ;; 0) echo off ;; *) echo unknown ;;
+  esac
+}
+servers_down() { # listed phone repos without a window in tmux session rc, space-separated
+  local up r out=
+  up=$(${KEEPAWAKE_TMUX:-tmux} list-windows -t '=rc' -F '#W' 2>/dev/null)
+  while IFS= read -r r; do
+    grep -qxF -- "$r" <<<"$up" || out="$out $r"
+  done < <(grep -vE '^[[:space:]]*(#|$)' "${REPOS_FILE:-/dev/null}" | sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//; s/^[[:space:]]*//' | sort -u)
+  echo "${out# }"
+}
+
+# --- the launchd job ---
+loaded() { $LAUNCHCTL print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+held() { # the job runs and its caffeinate holds both assertions
+  local job pid a
+  job=$($LAUNCHCTL print "$DOMAIN/$LABEL" 2>/dev/null) || return 1
+  [[ "$job" == *"state = running"* ]] || return 1
+  pid=$(cat "$S/caffeinate.pid" 2>/dev/null) && [ -n "$pid" ] || return 1
+  a=$($PMSET -g assertions 2>/dev/null | grep -F "pid $pid(caffeinate)")
+  [[ "$a" == *PreventUserIdleDisplaySleep* && "$a" == *PreventUserIdleSystemSleep* ]]
+}
+unload() {
+  local i
+  loaded || return 0
+  $LAUNCHCTL bootout "$DOMAIN/$LABEL" >/dev/null 2>&1
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do loaded || return 0; sleep 0.5; done
+  echo "keepawake: launchd still has $LABEL after ${i} tries: launchctl bootout $DOMAIN/$LABEL" >&2; return 1
+}
+state() { sed -n "s/^$1=//p" "$S/state" 2>/dev/null; }
+at() { date -r "$1" '+%a %F %H:%M'; }
+
+write_plist() { # [end-epoch]
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>$SELF</string><string>_hold</string>${1:+<string>$1</string>}
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>$S/log</string>
+  <key>StandardErrorPath</key><string>$S/log</string>
+</dict></plist>
+EOF
+}
+
+cmd_on() {
+  local secs='' now end='' i ok=0 u down r
+  if [ $# -gt 0 ]; then
+    [[ $# -eq 1 && "$1" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] && secs=$(awk -v h="$1" 'BEGIN{printf "%d", h*3600}')
+    [ "${secs:-0}" -gt 0 ] || { echo "usage: keepawake on [hours], e.g. keepawake on 10" >&2; return 2; }
+  fi
+  if locked; then echo "keepawake: refused, the screen is locked: unlock the Mac first" >&2; return 1; fi
+  if lid_closed; then echo "keepawake: refused, the lid is closed: open it first" >&2; return 1; fi
+
+  mkdir -p "$S" || return 1
+  unload || return 1
+  rm -f "$S/caffeinate.pid" "$S"/alerted-*
+  [ -f "$S/log" ] && [ "$(wc -c < "$S/log")" -gt 262144 ] && : > "$S/log"
+  now=$(date +%s); [ -n "$secs" ] && end=$((now + secs))
+  printf 'since=%s\nuntil=%s\n' "$now" "$end" > "$S/state"
+  write_plist "$end"
+  for i in 1 2 3 4 5; do   # launchd can refuse for a moment after a bootout
+    $LAUNCHCTL bootstrap "$DOMAIN" "$PLIST" 2>>"$S/log" && { ok=1; break; }
+    sleep 1
+  done
+  if [ $ok = 1 ]; then
+    ok=0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do held && { ok=1; break; }; sleep 0.5; done
+  fi
+  [ $ok = 1 ] || { unload; echo "keepawake: FAILED, the hold did not start: see $S/log" >&2; return 1; }
+  if [ -n "$end" ]; then echo "keepawake: on until $(at "$end")"; else echo "keepawake: on until 'keepawake off'"; fi
+
+  on_battery && echo "! on battery: plug in the charger"
+  u=$(auto_updates)
+  [ "$u" = on ] && echo "! automatic macOS updates are on, a restart would stop at the FileVault password: System Settings → General → Software Update → ⓘ"
+  down=$(servers_down); [ -n "$down" ] && echo "! phone servers not running: $down (start them: rc-servers)"
+  r=${KEEPAWAKE_ROUTER:-$(command -v mac-control-router || echo "$AGENTS_ROOT/mac-control-router/plugin/bin/mac-control-router")}
+  perl -e 'alarm 30; exec @ARGV or exit 127' "$r" doctor >/dev/null 2>&1 \
+    || echo "! mac-control-router doctor fails, app and screen work may not run: $r doctor"
+  return 0
+}
+
+cmd_off() {
+  local was=0; held && was=1
+  unload || return 1
+  rm -f "$PLIST" "$S/state" "$S/caffeinate.pid" "$S"/alerted-*
+  if [ $was = 1 ]; then echo "keepawake: off, normal sleep and lock timers apply"; else echo "keepawake: already off"; fi
+}
+
+cmd_status() {
+  local bad=0 since until down
+  line() { local m=' '; [ "$1" = ok ] || { m='!'; bad=1; }; printf '%s %-9s %s\n' "$m" "$2" "$3"; }
+  since=$(state since); until=$(state until)
+  if held; then
+    line ok hold "on since $(at "$since"), until $([ -n "$until" ] && at "$until" || echo "'keepawake off'")"
+  elif [ -n "$until" ] && [ "$(date +%s)" -ge "$until" ]; then line bad hold "off (ended $(at "$until"))"
+  elif loaded; then line bad hold "NOT HOLDING, launchd is restarting it: $S/log"
+  else line bad hold "off"; fi
+  if on_battery; then line bad charger "on battery"; else line ok charger "plugged in"; fi
+  if lid_closed; then line bad lid closed; else line ok lid open; fi
+  if locked; then line bad lock locked; else line ok lock unlocked; fi
+  case $(auto_updates) in
+    on) line bad updates "install automatically (may restart the Mac)" ;;
+    off) line ok updates "manual" ;;
+    *) line ok updates "unknown" ;;
+  esac
+  down=$(servers_down)
+  if [ -n "$down" ]; then line bad phone "not running: $down (rc-servers)"; else line ok phone "all servers running"; fi
+  return $bad
+}
+
+# --- the holder (run by launchd) ---
+log() { echo "$(date '+%F %T') $*"; }
+push() { # <message>; the topic stays out of argv and logs
+  local topic
+  topic=$(cat "$HOME/.config/agent-push/topic" 2>/dev/null); [ -n "$topic" ] || { log "no ntfy topic: no push"; return 0; }
+  ${KEEPAWAKE_CURL:-curl} -fsS -m 10 -H "Title: $AGENT_HOST · keepawake" -H "Priority: high" -H "Tags: warning" \
+    -H "Click: https://claude.ai/code" -d "$1" \
+    -K <(printf 'url = "%s/%s"\n' "${NTFY_SERVER:-https://ntfy.sh}" "$topic") >/dev/null 2>&1
+}
+alert() { # <name> <message>: once until cleared; a failed push is retried at the next check
+  [ -e "$S/alerted-$1" ] && return 0
+  if push "$2"; then : > "$S/alerted-$1"; log "alert: $1"; else log "alert: $1, push FAILED"; fi
+}
+check() {
+  if locked; then alert lock "The Mac is locked: agents can't use apps or the screen until it is unlocked."
+  else rm -f "$S/alerted-lock"; fi
+  if ! on_battery; then rm -f "$S/alerted-charger"
+  elif ! ${KEEPAWAKE_PRESENT:-"$HOME/.local/bin/agent-present"}; then
+    alert charger "The Mac is on battery: it stops when the battery is empty."
+  fi
+}
+hold() { # [end-epoch]
+  local end=${1:-} now n c
+  mkdir -p "$S"
+  ${KEEPAWAKE_CAFFEINATE:-caffeinate} -di -w $$ &   # -w: released with this process, even after kill -9
+  c=$!; echo "$c" > "$S/caffeinate.pid"
+  log "holding${end:+ until $(at "$end")}"
+  while :; do
+    now=$(date +%s)
+    if [ -n "$end" ] && [ "$now" -ge "$end" ]; then kill "$c" 2>/dev/null; log "ended"; exit 0; fi
+    kill -0 "$c" 2>/dev/null || { log "caffeinate died, restarting"; exit 1; }
+    check
+    n=${KEEPAWAKE_INTERVAL:-60}
+    [ -n "$end" ] && [ $((end - now)) -lt "$n" ] && n=$((end - now))
+    sleep "$n"
+  done
+}
+
+[ "$(uname)" = Darwin ] || { echo "keepawake: Mac only" >&2; exit 2; }
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  on) cmd_on "$@" ;;
+  off) cmd_off ;;
+  status) cmd_status ;;
+  _hold) hold "$@" ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -2,7 +2,7 @@
 
 Scripts symlinked into `~/.local/bin` on both hosts by `install.sh` (editing them here changes what runs; on cloud
 the links point into the rsync copy `~/claude-code-fleet`, refreshed by `./install.sh cloud`). Mac-only, not linked on
-cloud: `cc-capture`, `cc-sync-settings`, `cc-orchestrator-start`, `agent-relay`, `mac-remote-access`. The relay LaunchAgent runs copies of
+cloud: `cc-capture`, `cc-sync-settings`, `cc-orchestrator-start`, `agent-relay`, `mac-remote-access`, `keepawake`. The relay LaunchAgent runs copies of
 `agent-relay` and `agent-present` in `~/.local/libexec/cc-orchestrator/` (launchd can't read `~/Documents`);
 `./install.sh mac` refreshes them.
 | Script | What | Phase |
@@ -21,6 +21,7 @@ cloud: `cc-capture`, `cc-sync-settings`, `cc-orchestrator-start`, `agent-relay`,
 | `cc-relay-hook` | cloud: queue a relayed Mac hook event for `agent-relay` | 4 (used in 5) |
 | `agent-relay [--handle]` | Mac (LaunchAgent): one ssh to cloud; presence up, relayed hook events down; runs the Mac's own hash-checked handler | 5 |
 | `mac-remote-access [status\|add-key <pub>\|selftest\|apply [--force]]` | Mac: phone access (Remote Login check, Moshi key, keys-only sshd drop-in, AC sleep, mosh firewall; `apply` uses sudo, lockout-guarded) | 6 |
+| `keepawake on [hours]\|off\|status` | Mac: stay awake, displayed and unlocked while you're away (launchd job around `caffeinate -di`; no system setting changes); one push when the Mac locks or runs on battery ([iphone-setup](../docs/runbooks/iphone-setup.md) §D) | – |
 | `cc-doctor [--local]` | health check: tools, config and links, units/LaunchAgents, RC servers = `repos.txt`, relay, ntfy topic, settings drift, Full Disk Access, mosh firewall, disk. On the Mac also cloud (`--local` there) and Mac → cloud settings parity. Exit 1 on any FAIL; never prints the topic | 7 |
 
 Rules: `#!/usr/bin/env bash`, idempotent, shellcheck-clean (`make lint`), bash 3.2 compatible if it runs on the Mac.

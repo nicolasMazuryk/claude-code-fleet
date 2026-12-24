@@ -5,3 +5,9 @@ oci-free-tier-platform
 claude-power-user
 arbinet-specs
 arbinet
+hire-loop
+career-ops
+get-things-done
+browser-router
+mac-control-router
+fio-treasury
